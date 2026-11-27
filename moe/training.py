@@ -18,9 +18,9 @@ from torch.utils.data import DataLoader
 
 from encoding.training import seed_everything, to_device
 
-from .cache import STORAGE_DTYPES, build_embedding_cache
+from .cache import INFERENCE_DTYPES, STORAGE_DTYPES, build_embedding_cache
 from .checkpoint import load_checkpoint, restore_encoder, restore_model, restore_rng, save_checkpoint
-from .data import ADAPTERS, FLUX_UNIT, GRID_PRODUCTS, _site_key, build_loaders, product_names
+from .data import ADAPTERS, FLUX_UNIT, GATHER_MODES, GRID_PRODUCTS, _site_key, build_loaders, product_names
 from .encoder import ENCODER_OPTIONS, load_environmental_encoder
 from .growth import CandidateTrainer, GrowthManager
 from .model import (
@@ -981,7 +981,7 @@ CONTINUAL_DEFAULTS = {
 DATA_DEFAULTS = {
     "simulation_dir": "data/methane_data/simulations", "observations_dir": "data/methane_data/observations",
     "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_dtype": "float32",
-    "cache_chunk_rows": 4096, "split_seed": 42, "split_manifest_dir": "moe/runs/splits-v2",
+    "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": "moe/runs/splits-v2",
     "simulation_mode": "full", "simulation_split_mode": "temporal", "simulation_spatial_block_degrees": 5,
     "simulation_date_range": ["1979-01-01", "9999-01-01"], "simulation_tile_mib": 16,
     "simulation_daily_start": "1979-01-01", "samples_per_simulation_source": {"train": 12000, "validation": 3000},
@@ -989,7 +989,7 @@ DATA_DEFAULTS = {
     "observation_date_range": ["1980-01-01", "2026-01-01"], "observation_site_ids": None,
     "observation_cohort": None, "adapters": {},
 }
-CACHE_OPTIONS = {"embedding_mode", "cache_path", "cache_dtype"}
+CACHE_OPTIONS = {"embedding_mode", "cache_path", "cache_dtype", "cache_export"}
 
 
 def _check_keys(mapping, allowed, section):
@@ -1007,10 +1007,19 @@ def _data_options(base, overrides):
 
 
 def _check_cache_options(data):
-    if data["embedding_mode"] not in {"online", "cached"} or data["gather_mode"] not in {"history", "query_window"}:
+    if data["embedding_mode"] not in {"online", "cached"} or data["gather_mode"] not in GATHER_MODES:
         raise ValueError("Invalid embedding_mode or gather_mode")
     if data["cache_dtype"] not in STORAGE_DTYPES or data["cache_chunk_rows"] < 1:
         raise ValueError("Expected cache_dtype float32/float16 and positive cache_chunk_rows")
+    export = data["cache_export"]
+    _check_keys(export, {"batch_size", "batch_sizes", "block_rows", "block_rows_by_product", "num_workers",
+                         "prefetch_factor", "pin_memory", "location_year", "precision", "source_cache"}, "data.cache_export")
+    if export.get("precision", "fp32") not in INFERENCE_DTYPES:
+        raise ValueError("Cache inference precision must be fp32 or bf16")
+    sizes = [export.get("batch_size", 1), export.get("block_rows", 1), export.get("prefetch_factor", 1),
+             *export.get("batch_sizes", {}).values(), *export.get("block_rows_by_product", {}).values()]
+    if min(sizes) < 1 or export.get("num_workers", 0) < 0:
+        raise ValueError("Cache export requires positive block and batch sizes and nonnegative workers")
     if data["embedding_mode"] == "cached" and not data["cache_path"]:
         raise ValueError("Cached mode requires data.cache_path")
 
@@ -1111,11 +1120,20 @@ def _serialize_config(config):
     return json.loads(json.dumps(config, default=str, allow_nan=False))
 
 
+def _without_cache_runtime(data):
+    saved = {key: value for key, value in data.items() if key != "cache_export"}
+    if data.get("embedding_mode") == "cached" and data.get("cache_export", {}).get("precision") == "bf16":
+        saved["cache_export"] = {"precision": "bf16"}
+    return saved
+
+
 def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *, prepare_data=False, build_cache=False):
     """Fit one stage, inspect its frozen partitions, or resume an offline embedding build."""
     if stage not in STAGE_SOURCES:
         raise ValueError(f"Unknown MoE training stage: {stage}")
     encoder_options, model_options, data, options = _settings(config, stage)
+    stage_data = config.get("training", {}).get(stage, {}).get("data", {})
+    explicit_window = "gather_mode" in (config.get("data", {}) | stage_data)
     source_checkpoint = resume or checkpoint
     payload = load_checkpoint(source_checkpoint) if source_checkpoint else None
     prior_stages = {"pretrain": (), "finetune": ("pretrain", "finetune", "continual"),
@@ -1128,6 +1146,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if (stage == "finetune" and checkpoint and payload["stage"] != "pretrain" and not data["observation_cohort"]):
         raise ValueError("Fine-tuning from an observation checkpoint requires a new data.observation_cohort")
     past_settings = payload["effective_config"] if payload else None
+    if payload and not explicit_window:
+        data["gather_mode"] = past_settings["data"]["gather_mode"]
     if payload and any(data[key] != past_settings["data"][key] for key in ("gather_mode", "simulation_daily_start")):
         raise ValueError("MoE checkpoint lineage must retain gather_mode and simulation_daily_start")
     if options["distillation_weight"] and payload is None:
@@ -1150,6 +1170,11 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     seed_everything(options["training_seed"])
     expected_provenance = payload["encoder_provenance"] if payload else None
     encoder = load_environmental_encoder(encoder_options, expected_provenance=expected_provenance).to(device)
+    if encoder.recurrent and not explicit_window and not payload:
+        data["gather_mode"] = "history_and_query_window"
+    if encoder.recurrent != (data["gather_mode"] == "history_and_query_window"):
+        raise ValueError("The recurrent JEPA requires data.gather_mode: history_and_query_window; "
+                         "legacy JEPA requires history or query_window")
     if payload:
         restore_encoder(encoder, payload)
     if build_cache:
@@ -1190,14 +1215,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                                 config.get("training", {}).get(stage, {}).get("output_dir",
                                     Path(options["output_dir"]) / stage)))
     output.mkdir(parents=True, exist_ok=True)
-    replay_config = {name: pool | {"data": {key: data_by_pool[name][key] for key in sorted(CACHE_OPTIONS)}}
+    replay_config = {name: pool | {"data": _without_cache_runtime(
+                        {key: data_by_pool[name][key] for key in sorted(CACHE_OPTIONS)})}
                      if name in data_by_pool else pool for name, pool in options["replay"].items()}
     effective = _serialize_config({
         "stage": stage,
         "source_checkpoint": past_settings["source_checkpoint"] if resume else str(Path(checkpoint).resolve()) if checkpoint else None,
         "encoder": {**encoder.provenance, "frozen": True},
         "moe": {**model.config, "routing_type": "dense"},
-        "data": data,
+        "data": _without_cache_runtime(data),
         "training": {**options, "device": str(device), "output_dir": str(output.resolve()), "replay": replay_config,
                      "mixed_precision": str(amp_dtype).removeprefix("torch.") if amp_dtype is not None else "fp32",
                      "enabled_constraints": {key: bool(options[f"{key}_weight"])

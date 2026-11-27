@@ -8,7 +8,7 @@ import torch
 
 from .encoder import EMBEDDING_VERSION_KEYS, weights_fingerprint
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 
 def rng_state(device=None):
@@ -64,8 +64,8 @@ def save_checkpoint(path, model, encoder, effective_config, *, stage, criterion=
 def load_checkpoint(path, map_location="cpu"):
     payload = torch.load(path, map_location=map_location, weights_only=True)
     if payload.get("format_version") != FORMAT_VERSION:
-        raise ValueError(f"Incompatible MoE checkpoint: {path}. Start a new MoE run with the existing JEPA checkpoint "
-                         "and Task 1 split manifests. This format requires two normalized tasks and independent routers.")
+        raise ValueError(f"Incompatible MoE checkpoint: {path}. Start a new MoE run with an explicit JEPA encoder "
+                         "and the existing Task 1 split manifests.")
     return payload
 
 

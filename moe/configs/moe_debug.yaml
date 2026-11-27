@@ -1,10 +1,11 @@
 # Run from the repository root. This configuration deliberately restricts simulation coverage.
 encoder:
-  checkpoint: auto
+  checkpoint: encoding/model_save/soil_5km_trial_4/encoder.pt
   expected_best_epoch: 4
   spatial_selection: intersects
 
 data:
+  gather_mode: history
   split_seed: 42
   split_manifest_dir: moe/runs/splits-debug-v2
   simulation_mode: debug

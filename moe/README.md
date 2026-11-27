@@ -1,6 +1,6 @@
 # Continual Mixture of Response Experts
 
-同一个模型预测 Emission 和 Uptake，分别对应自然甲烷排放与 upland 土壤甲烷交换。Environmental JEPA 把每个点或格点区域的日、月 Query 编为 128 维向量。`ContinualMethaneMoE` 对同一向量计算共享基础预测 \(b(z)\in\mathbb R^2\)、各专家的残差 \(r_k(z)\in\mathbb R^2\)，以及每个任务单独的路由
+同一个模型估计 Emission 和 Uptake，分别对应自然甲烷排放与 upland 土壤甲烷交换。Environmental JEPA 把每个点或格点区域的 Query 编为一个向量，默认维度为 64。共享预测器、专家、两个 Router、Signature 和 anchor 均按 Encoder 实际维度构建。`ContinualMethaneMoE` 对同一向量计算共享基础预测 \(b(z)\in\mathbb R^2\)、各专家的残差 \(r_k(z)\in\mathbb R^2\)，以及每个任务单独的路由
 
 \[
 \pi_{q,k}(z)=\operatorname{softmax}_k\!\left(\frac{g_{q,k}(z)-\beta_q d_{k,q}(z)}{\tau}\right),
@@ -13,11 +13,10 @@
 
 ## JEPA 权重与 Query
 
-- `encoder.checkpoint: auto` 从 `encoding/model_save/*/` 查找与验证 `jepa_loss` 最佳轮次相符、且保存于该轮的导出权重。本仓库找到 `encoding/model_save/soil_5km_trial_4/encoder.pt`。同目录 `last.pt` 记录 `epoch=4` 和完整验证历史。`train.log` 中第 4 轮 `jepa_loss=0.0142367887`，第 3 轮为 `0.0156018262`。含方差惩罚的总 `loss` 则在第 3 轮较低（`0.0382674098` 对 `0.0386355824`）。
-- 加载时逐张量对照导出权重与 `last.pt` 中的 `online_encoder.*`，构造 `EnvironmentalEncoder`，并保存 checkpoint 路径、SHA-256、模型配置、驱动表、采样配置和 Query / preprocessing 版本。显式路径可指向 Encoder 导出或完整 JEPA checkpoint。若有意使用无法验证轮次的独立导出，将 `expected_best_epoch` 设为 `null`，并提供用于读取采样参数的 `encoder.jepa_config`。
-- Online 模式复用 `QuerySpec`、`MultiResolutionGatherer` 和 `EnvironmentalCollator`。时间区间为 UTC 左闭右开。默认读取 Query 起点以前的 14 天历史。使用当期环境驱动估计通量时可配置 `query_window`，此时覆盖整个日或月。切换模式会改变模型输入的时间信息，训练与部署应保持一致。
-- 当前产品默认使用 `encoder.spatial_selection: intersects`，读取与矩形有正面积相交的原生像元，每轴完整宽度最多 2°。从原第 4 轮 JEPA 切换到该策略时使用 5,120 个 tokens 的产品预算，可通过 `encoder.max_tokens` 调整。显式指定 `centers` 可重放原采样策略。空间规则和实际采样策略参与缓存校验，原版本的 embedding 缓存需重新生成。
-- MoE 的所有训练和候选适配均使用同一份冻结 Encoder。它全程处于 eval 模式。Online 和 Cache 构建均用 FP32 生成 latent，MoE 本身可用 FP32、BF16 或 FP16。独立 JEPA 训练入口位于 [encoding](../encoding/README.md)。
+- 正式配置指向 `encoding/model_save/environmental_jepa_global/best.pt`，按完整全球验证的 Loss 选出。任一小试验的 `encoder.pt` 或完整 `last.pt` 也可用显式路径加载。独立的新版导出自带采样设置。旧版独立导出使用 `encoder.jepa_config` 提供采样参数。与 `last.pt` 同目录时会逐张量核对 Online 参数。
+- `data.gather_mode: history_and_query_window` 为 Recurrent JEPA 的下游模式。日 Query 读取当日及其之前 90 天，月 Query 读取全月及月初前 90 天。时区为 UTC，动态输入截至 Query 结束日界。数据起始处使用实际历史长度。历史长度继承 Encoder 导出设置。
+- `moe_debug.yaml` 可复现原先 128 维 Cross Attention baseline。其第 4 轮 `jepa_loss=0.0142367887`，含方差惩罚的最低总损失在第 3 轮。旧模型支持 `history` 和 `query_window`。设置 `centers` 可重放该 checkpoint 原先的空间选择。新配置默认 `intersects`，读取与矩形有正面积相交的原生像元，每轴完整宽度最多 2°。
+- MoE 的所有训练和候选适配均使用同一份冻结 Encoder。Online 和默认 Cache 均用 FP32 生成 latent。可为离线 Cache 配置 BF16，计算精度写入缓存 provenance。MoE 本身可用 FP32、BF16 或 FP16。 [JEPA 训练入口](../encoding/README.md)
 
 ## Expert Signature
 
@@ -42,7 +41,7 @@ d_{k,q}(z)=\frac{1}{D}\sum_d\frac{(z_d-\mu_{k,q,d})^2}{\sigma^2_{k,q,d}+\epsilon
 
 验证按任务、来源 × 任务、产品报告物理单位 RMSE、MAE、R² 和归一化 MSE。每条样本等权的指标之外，观测验证还给出站点等权的 `site_equal` 指标，各站点先在站内平均。模型选择使用配置指定的 `weighted_normalized_mse`，即对应权重方案下的任务 × 来源归一化 MSE 加权和。训练目标中启用的 Huber、蒸馏、Replay、均衡和物理正则项各自记录。
 
-源校准和物理约束默认权重为零。可选源校准按来源和任务在归一化空间计算仿射变换。符号约束用物理零点，惩罚按任务标准差缩放。启用 `physical_response_weight` 时，在线 batch 须包含可信的 `physical_response[task]["reference"]` 和可选 `weights`，形状与 `environment["values"]` 的 `[B, token, driver]` 一致。参考值单位为通量率除以驱动的原始物理单位。输入导数经过冻结 JEPA，再乘任务标准差。
+源校准和物理约束默认权重为零。可选源校准按来源和任务在归一化空间计算仿射变换。符号约束用物理零点，惩罚按任务标准差缩放。启用 `physical_response_weight` 时，在线 batch 须包含可信的 `physical_response[task]["reference"]` 和可选 `weights`，形状与 `environment["values"]` 一致。Recurrent 模式的 `[K, driver]` 原生行可被多条 Query 共用，参考值须采用相同布局并对应对这些 Query 预测总和的导数。参考值单位为通量率除以驱动的原始物理单位，输入导数经过冻结 JEPA，再乘任务标准差。
 
 ## 训练阶段
 
@@ -79,7 +78,7 @@ TEM 两个产品都缺少显式坐标边界属性。日排放纬度递增，范�
 - 正式配置 `simulation_mode: full` 使用 1979 年起全部可用的合法网格标签。默认 `simulation_split_mode: temporal` 按产品将末段约 20% 的整年划给 Validation，前段用于 Training。当前 TEM 日排放留出 2011–2018，TEM 月氧化留出 2013–2020，MeMo 留出 2006–2009。可用 `simulation_split_mode: spatial` 恢复全球共享 5° 空间块的 80/20 划分，同样遍历全部有效标签。模拟阶段只有 Training 和 Validation。
 - 清单记录 native tile、有效标签数、位图偏移和 SHA-256。训练按需读取 tile，打乱 shard 和 shard 内的连续 128-batch 区间。每个完整 epoch 覆盖全部 Training 和 Validation。全量 batch size 8 时有 90,266,303 个训练 batch，其中 TEM 日排放 86,794,659 个，Uptake 3,471,644 个。每批属于同一产品，数据按原始频率进入 optimizer。
 - `log_interval_steps`、`validation_interval_steps`、`checkpoint_interval_steps` 以成功的 optimizer updates 为单位。全量配置每 10,000 步用各产品固定的 16 个 Validation batch 选 `best.pt`。epoch 末报告完整 Validation，并用同一固定样本比较最佳模型、更新调度与早停。当 `validation_probe_batches_per_product: 0` 时以完整 Validation 选最佳。全量 Training、Validation 的 batch 游标与累计统计可以从 `last.pt` 恢复。
-- 1979 年初的历史窗口只从 `simulation_daily_start: '1979-01-01'` 读取实际可用的日驱动。没有日历史时使用已有静态环境。之后缺驱动文件或没有任何环境 token 的有效标签会报错。
+- 1979 年初按 `simulation_daily_start: '1979-01-01'` 截断历史，使用当期动态数据和可用静态变量。全日缺失动态时 Encoder 提供显式缺失表示。缺少所需的日驱动年度文件会报告路径。
 - `samples_per_simulation_source` 仅在 `simulation_mode: debug` 下决定候选上限。独立的 [moe_debug.yaml](configs/moe_debug.yaml) 用于小规模运行。
 
 ## 观测划分和 Replay
@@ -118,11 +117,11 @@ python -m moe.train --config moe/configs/moe.yaml --stage continual \
 
 用 `--resume <run_dir>/last.pt` 从同一阶段已保存的游标继续，训练有效配置须匹配。`--checkpoint` 启动新阶段，同一 lineage 的 Encoder、输入语义和已有 MoE 拓扑必须匹配。不同阶段的训练设置按 common 再按该阶段合并。可用 `--output-dir` 指定实验目录。CUDA 支持 `mixed_precision: fp32`、`fp16` 或 `bf16`，调试配置默认 CPU FP32。
 
-`effective_config.json` 与 checkpoint 记录合并后的设置、Encoder 输入清单、标签统计来源、实际启用的约束和固定 Validation 选择方案。`last.pt`、`best.pt` 保存模型拓扑、参数与 buffers、Python / NumPy / PyTorch 随机状态、optimizer、适用的 scheduler / scaler、固定 Teacher 和进度。旧 MoE v1 checkpoint 会明确报错。迁移时用原 JEPA 权重和 Task 1 的 v2 清单启动新的 MoE 训练。
+`effective_config.json` 与 checkpoint 记录合并后的设置、Encoder 输入清单、标签统计来源、实际启用的约束和固定 Validation 选择方案。`last.pt`、`best.pt` 保存模型拓扑、参数与 buffers、Python / NumPy / PyTorch 随机状态、optimizer、适用的 scheduler / scaler、固定 Teacher 和进度。MoE checkpoint 格式升到 v3。切换 Encoder 时使用匹配的导出和既有 Task 1 v2 清单启动独立的 MoE 训练。
 
 ### Embedding Cache
 
-配置 `data.cache_path` 为目录，`data.cache_dtype` 选 `float32` 或 `float16`。构建与恢复使用同一个命令。
+配置 `data.cache_path` 为目录，`data.cache_dtype` 默认 `float16`。 `data.cache_export` 独立控制离线推理，含 `batch_sizes`、`block_rows`、`block_rows_by_product`、`num_workers`、`prefetch_factor`、`pin_memory`、`precision` 及 reader cache 上限。构建与恢复使用同一个命令。
 
 ~~~bash
 python -m moe.train --config moe/configs/moe.yaml --stage pretrain --build-cache
@@ -130,9 +129,15 @@ python -m moe.train --config moe/configs/moe.yaml --stage pretrain --build-cache
 
 完成后设 `data.embedding_mode: cached` 开始相应阶段。构建只覆盖该阶段的固定 Training 和 Validation，可将多个阶段的 Query 存到同一兼容目录。不同历史池可在 `replay.simulation.data`、`replay.observation.data`、`growth_validation_data` 指定 `embedding_mode`、`cache_path`、`cache_dtype`。
 
-Cache 使用按 Query 年份分片的 SQLite，按 batch 查索引和按页读取。构建按 `cache_chunk_rows` 提交并记录游标，恢复时跳过已保存的 Query。版本检查包括 Encoder 实际参数和 buffers 的 SHA-256、Query 版本、preprocessing 代码指纹、采样、gather mode 与起始覆盖。Driver 清单记录解析路径、inode、大小、mtime 和 ctime，小文件同时核对内容 SHA-256。原文件被替换或原路径的内容被改写后需在新目录重建。标签改变且 Query 与环境版本相同时可复用已有行。
+Cache v3 使用按 Query 年份分片的 SQLite。离线构建从已核验的模拟位图按年、位置与日期得到等价 Query，日产品继续约束在原生空间分片内，月产品在年内保持各月相邻。worker 读取有界时间块并预取。一个时间块可分成多个 GRU 推理 batch，共用冻结的 Daily Spatial Embedding。每个 Query 的 GRU 独立零初始化并按自己的窗口取日向量。日向量只在内存中保留到块处理结束。
 
-全量 Training 和 Validation 的 128 维向量粗计 FP32 约 462 GB、FP16 约 231 GB，另有 Query 索引与页开销。FP16 是存储精度选项，模型读入时转为 FP32。
+在 RTX 5000 Ada 节点上推荐 4 个专用 Cache reader、每 worker 预取 1 块与 32 MiB NetCDF chunk cache。默认推理 batch / 读取块分别为 TEM 日 512 / 1,024、TEM 月 128 / 256、MeMo 月 64 / 192、FLUXNET 256 / 256、Chamber 128 / 128。较小的月度读取块让预取 worker 更容易并行。默认用 FP32 计算后存为 FP16。真实样本上 FP16 单独量化的最大绝对误差约 0.00055，使用 BF16 计算约 0.019。每个完整 TEM 日序列上的跨批复用可把空间日编码从 4,505 次降到 455 次。
+
+构建按 `cache_chunk_rows` 提交并记录游标，恢复时跳过已提交的块，再用 SQLite Query identity 校验幂等性。改变推理 batch 或 worker 数可以沿用时间块游标，改变扫描顺序或块边界会从新游标扫描并复用已有行。版本检查包括 Encoder 架构、维度、权重、Query、预处理、采样、gather mode、起始覆盖和推理精度。原始数据版本或 FP32/BF16 计算精度变化需使用匹配的缓存目录。
+
+按全量 Training 和 Validation 的 902,238,273 个标签各存一个 64 维向量估算，FP32 为 231.0 GB，FP16 为 115.5 GB。三个真实分片面板测得含 SQLite 页面和 Query 键的空间约 215–246 B/标签，按产品数量加权约 195 GB，正式运行应为 SQLite 页增长和临时文件留空间。同一版本的相同 Query 可以去重。FP16 是存储精度，模型读入时转为 FP32。
+
+按 TEM 日、TEM 月、MeMo 月的连续 8,306 / 4,104 / 4,133 条面板首轮实测 1,329 / 161 / 76 条/秒，单节点顺序构建外推约 10.3 天。其他年份和区域的小块首轮外推约 53 天，重复读取同范围的热页结果约 3.9 天。估算对 NFS 读状态和空间局部性敏感，按年构建时可根据实际进度重新估计。MeMo 首轮 54.2 秒中，等待准备 52.9 秒、GPU 三阶段约 0.85 秒、SQLite 写入 0.31 秒。`encoding.performance cache` 覆盖三个模拟源和两个观测源，分别测量推理批大小、并行预取、时间块、SQLite 写入与精度。
 
 ### 指标与专家记录
 

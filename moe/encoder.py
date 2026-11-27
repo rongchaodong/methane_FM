@@ -1,23 +1,24 @@
 import hashlib
 import inspect
 import json
-import re
 from pathlib import Path
 
 import torch
 from torch import nn
 
-from encoding import DriverRegistry, EnvironmentalEncoder, MultiResolutionGatherer, build_data_sources
+from encoding import DriverRegistry, MultiResolutionGatherer, build_data_sources, build_encoder
 from encoding.dataset import EnvironmentalCollator
+from encoding.model import ENCODER_FORMAT, SpatioTemporalEnvironmentalEncoder
+from encoding.sources import driver_inventory
 from encoding.specs import DEFAULT_MAX_TOKENS
 from encoding.training import load_config
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXPORT_VERSION = "environmental-jepa-online-v1"
+EXPORT_VERSION = "environmental-jepa-online-v2"
 QUERY_VERSION = "encoding-query-spec-v2"
 ONLINE_PREFIX = "online_encoder."
-EMBEDDING_VERSION_KEYS = ("weights_sha256", "query_version", "preprocessing_version", "sampling", "drivers")
+EMBEDDING_VERSION_KEYS = ("weights_sha256", "query_version", "preprocessing_version", "sampling", "drivers", "model_config")
 ENCODER_OPTIONS = {"checkpoint", "expected_best_epoch", "best_metric", "checkpoint_dir", "latent_dim",
                    "jepa_config", "spatial_selection", "max_tokens"}
 
@@ -30,31 +31,11 @@ def weights_fingerprint(state):
     return digest.hexdigest()
 
 
-def driver_inventory(registry, *, hash_small=True):
-    """Version the actual inputs, including in-place edits that preserve the modification time."""
-    inventory = {}
-    for driver in registry.drivers.values():
-        pattern = Path(re.sub(r"\{year[^}]*\}", "[0-9][0-9][0-9][0-9]", driver.path))
-        paths = (sorted(pattern.parent.glob(pattern.name)) if "{year" in driver.path else [pattern])
-        if not paths:
-            raise FileNotFoundError(f"No environmental driver files match {driver.path}")
-        files = []
-        for path in paths:
-            stat = path.stat()
-            version = {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-                       "ctime_ns": stat.st_ctime_ns, "inode": stat.st_ino}
-            if hash_small and stat.st_size <= 16 * 1024**2:
-                version["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-            files.append(version)
-        inventory[driver.name] = files
-    return inventory
-
-
 def preprocessing_fingerprint(registry, model_config):
     from .data import MoECollator
 
     digest = hashlib.sha256(json.dumps([registry, model_config]).encode())
-    for name in ("specs.py", "sources.py", "projected.py", "gather.py", "model.py"):
+    for name in ("specs.py", "sources.py", "projected.py", "gather.py", "model.py", "dataset.py"):
         digest.update((REPO_ROOT / "encoding" / name).read_bytes())
     for function in (EnvironmentalCollator, MoECollator.gather_context):
         digest.update(inspect.getsource(function).encode())
@@ -104,6 +85,7 @@ class EnvironmentalEmbedding(nn.Module):
         self.encoder, self.sampling, self.provenance = encoder, sampling, provenance
         self.registry = encoder.registry
         self.latent_dim = encoder.latent_dim
+        self.recurrent = isinstance(encoder, SpatioTemporalEnvironmentalEncoder)
         self.encoder.requires_grad_(False)
         self.eval()
 
@@ -111,7 +93,7 @@ class EnvironmentalEmbedding(nn.Module):
         return super().train(False)
 
     def make_gatherer(self):
-        return MultiResolutionGatherer(self.registry, build_data_sources(self.registry), self.sampling)
+        return MultiResolutionGatherer(self.registry, build_data_sources(self.registry, self.sampling), self.sampling)
 
     def forward(self, batch):
         # Physical response supervision differentiates with respect to raw drivers.
@@ -132,6 +114,8 @@ def load_environmental_encoder(config, expected_provenance=None):
     path, expected, metric = _resolve_checkpoint(config)
     item = torch.load(path, map_location="cpu", weights_only=True)
     if "state_dict" in item and "registry" in item:
+        if item.get("format_version", 1) not in (1, ENCODER_FORMAT):
+            raise ValueError("Unsupported environmental encoder export version")
         registry, model_config, weights = item["registry"], item["model_config"], item["state_dict"]
         companion = path.with_name("last.pt")
         training = torch.load(companion, map_location="cpu", weights_only=True) if companion.is_file() else None
@@ -140,9 +124,11 @@ def load_environmental_encoder(config, expected_provenance=None):
             if weights.keys() != online.keys() or any(not torch.equal(weights[key], online[key]) for key in weights):
                 raise ValueError(f"Export does not match the online context encoder in {companion}")
             training_registry = DriverRegistry.from_dict(training["config"]["registry"]).to_dict()
-            if registry != training_registry or any(model_config[key] != value
+            if registry != training_registry or any(model_config.get(key, "cross_attention") != value
                                                    for key, value in training["config"]["model"].items()):
                 raise ValueError(f"Export configuration does not match {companion}")
+            if item.get("sampling") is not None and item["sampling"] != training["config"].get("sampling", {}):
+                raise ValueError(f"Export sampling configuration does not match {companion}")
     elif "model" in item and "config" in item:
         training = item
         registry = DriverRegistry.from_dict(item["config"]["registry"]).to_dict()
@@ -155,13 +141,22 @@ def load_environmental_encoder(config, expected_provenance=None):
     epoch = training.get("epoch") if training is not None else None
     if expected is not None and (best is None or epoch != expected or best["epoch"] != expected):
         raise ValueError(f"Cannot verify {path} as best epoch {expected} by validation {metric}")
-    sampling = (training["config"].get("sampling", {}) if training is not None
-                else load_config(config.get("jepa_config", REPO_ROOT / "encoding/configs/environmental_jepa.yaml"))["sampling"])
-    selection = config.get("spatial_selection", "intersects")
-    budget = sampling.get("max_tokens", DEFAULT_MAX_TOKENS)
-    if selection != sampling.get("spatial_selection", "centers"):
-        budget = DEFAULT_MAX_TOKENS
-    sampling = {**sampling, "spatial_selection": selection, "max_tokens": config.get("max_tokens", budget)}
+    sampling = training["config"].get("sampling", {}) if training is not None else item.get("sampling")
+    if sampling is None:
+        if "jepa_config" not in config:
+            raise ValueError("An older standalone JEPA export requires encoder.jepa_config for its sampling settings")
+        sampling = load_config(config["jepa_config"])["sampling"]
+    encoder = build_encoder(DriverRegistry.from_dict(registry), model_config)
+    recurrent = isinstance(encoder, SpatioTemporalEnvironmentalEncoder)
+    if recurrent:
+        sampling = {"history_days": 90, "spatial_selection": "intersects", **sampling}
+    selection = config.get("spatial_selection", sampling["spatial_selection"] if recurrent else "intersects")
+    budget_key = "max_daily_tokens" if recurrent else "max_tokens"
+    budget = (sampling.get(budget_key, DEFAULT_MAX_TOKENS)
+              if selection == sampling.get("spatial_selection", "centers") else DEFAULT_MAX_TOKENS)
+    sampling = {**sampling, "spatial_selection": selection, budget_key: config.get("max_tokens", budget)}
+    model_config = {**model_config, "architecture": "spatio_temporal_gru" if recurrent else "cross_attention",
+                    "latent_dim": encoder.latent_dim}
     provenance = dict(checkpoint=str(path.resolve()), checkpoint_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                       weights_sha256=weights_fingerprint(weights),
                       role="online_context", version=EXPORT_VERSION, epoch=epoch,
@@ -173,8 +168,7 @@ def load_environmental_encoder(config, expected_provenance=None):
         for key in EMBEDDING_VERSION_KEYS:
             if provenance[key] != expected_provenance.get(key):
                 raise ValueError(f"JEPA embedding provenance differs from the MoE checkpoint: {key}")
-    encoder = EnvironmentalEncoder(DriverRegistry.from_dict(registry), **model_config)
-    if encoder.latent_dim != config.get("latent_dim", 128):
+    if encoder.latent_dim != config.get("latent_dim", encoder.latent_dim):
         raise ValueError("JEPA checkpoint latent dimension does not match encoder.latent_dim")
     encoder.load_state_dict(weights, strict=True)
     return EnvironmentalEmbedding(encoder, sampling, provenance)

@@ -23,7 +23,8 @@ def random_seed():
 
 
 def small_model(**options):
-    return ContinualMethaneMoE(expert_hidden_dims=(12, 8), shared_hidden_dims=(12,), **options)
+    return ContinualMethaneMoE(expert_hidden_dims=(12, 8), shared_hidden_dims=(12,),
+                               **{"latent_dim": 128, **options})
 
 
 def batch_for(latent, kind="emission"):
@@ -453,5 +454,5 @@ def test_stage_options_and_checkpoint_format(tmp_path):
         assert model.router.temperature == expected
     legacy = tmp_path / "old.pt"
     torch.save({"format_version": 1}, legacy)
-    with pytest.raises(ValueError, match="existing JEPA checkpoint and Task 1 split manifests"):
+    with pytest.raises(ValueError, match="Task 1 split manifests"):
         load_checkpoint(legacy)

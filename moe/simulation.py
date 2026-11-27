@@ -247,6 +247,7 @@ class SimulationSplit(Dataset):
         self.pid = None
         self.files = OrderedDict()
         self.cache = None
+        self.location_order = None
         self.index_stream = None
 
     def __len__(self):
@@ -279,12 +280,83 @@ class SimulationSplit(Dataset):
             raise ValueError("Simulation bitmap has an unexpected valid label count.")
         labels = self.grid.read_tile(self.files[year][self.grid.options["variable"]], tile)
         self.cache = (index, periods, cell_offset, cells, offsets, labels.ravel())
+        self.location_order = None
         return self.cache[1:]
 
     def __getitem__(self, index):
         shard = bisect_right(self.ends, index)
         rank = index - (self.ends[shard - 1] if shard else 0)
-        periods, cell_offset, cells, offsets, labels = self._load(shard)
+        return self._sample_at(self._load(shard), rank)
+
+    def cache_batch(self, indices):
+        """Traverse one native shard by location, then time, for frozen encoding."""
+        shard = bisect_right(self.ends, indices[0])
+        start = self.ends[shard - 1] if shard else 0
+        tile = self._load(shard)
+        if self.location_order is None:
+            self.location_order = np.argsort(tile[3] % tile[2], kind="stable")
+        return [self._sample_at(tile, self.location_order[index - start]) for index in indices]
+
+    def cache_blocks(self, block_rows, skip):
+        """Enumerate the frozen bitmap with location and calendar time adjacent."""
+        with self.bitmap.open("rb") as stream:
+            if self.grid.options["period"] == "day":
+                groups = (([shard], shard["labels"]) for shard in self.shards)
+            else:
+                # Monthly native slabs can be month-major across several years.
+                # Assemble the validity rows for one calendar year before export.
+                by_year = defaultdict(list)
+                for shard in self.shards:
+                    periods, offset, cells = self.grid.tile_layout(shard["tile"])
+                    for row, period in enumerate(periods[periods >= 0]):
+                        year = int(self.grid.period_years[period])
+                        by_year[year].append((int(period), offset, cells, shard["offset"], row))
+                groups = ((by_year[year], None) for year in sorted(by_year))
+            scanned = 0
+            for group, count in groups:
+                if count is not None and skip >= (blocks := (count + block_rows - 1) // block_rows):
+                    skip -= blocks
+                    scanned += count
+                    continue
+                if count is not None:
+                    shard = group[0]
+                    periods, offset, cells = self.grid.tile_layout(shard["tile"])
+                    periods = periods[periods >= 0]
+                    mask = self._bitmap_span(stream, shard["offset"], 0, len(periods) * cells)
+                    mask = mask.reshape(len(periods), cells)
+                    if int(mask.sum()) != count:
+                        raise ValueError("Simulation cache traversal found an unexpected daily label count")
+                else:
+                    group.sort(key=lambda item: self.grid.dates[item[0]][0])
+                    periods = np.asarray([entry[0] for entry in group])
+                    _, offset, cells, _, _ = group[0]
+                    if any(entry[1:3] != (offset, cells) for entry in group):
+                        raise ValueError("Monthly cache shards must share the native spatial grid")
+                    mask = np.stack([self._bitmap_span(stream, byte, row * width, width)
+                                     for _, _, width, byte, row in group])
+                indices = np.flatnonzero(mask.T)
+                scanned += len(indices)
+                for start in range(0, len(indices), block_rows):
+                    if skip:
+                        skip -= 1
+                        continue
+                    cells_at, dates_at = divmod(indices[start:start + block_rows], len(periods))
+                    yield [{"query": self.grid.query(periods[date], offset + cell), "product": self.grid.product}
+                           for cell, date in zip(cells_at, dates_at)]
+            if scanned != len(self):
+                raise ValueError("Simulation cache traversal does not match the frozen split label count")
+
+    @staticmethod
+    def _bitmap_span(stream, offset, start, length):
+        byte, bit = divmod(start, 8)
+        stream.seek(offset + byte)
+        packed = stream.read((bit + length + 7) // 8)
+        if len(packed) * 8 < bit + length:
+            raise ValueError("Simulation bitmap ended inside a native row")
+        return np.unpackbits(np.frombuffer(packed, dtype=np.uint8), bitorder="little")[bit:bit + length]
+
+    def _sample_at(self, tile, rank):
+        periods, cell_offset, cells, offsets, labels = tile
         offset = int(offsets[rank])
         row, cell = divmod(offset, cells)
         sample = self.grid.sample_value(periods[row], cell_offset + cell, labels[offset])
@@ -299,3 +371,4 @@ class SimulationSplit(Dataset):
         if self.index_stream is not None:
             self.index_stream.close()
         self.index_stream = self.cache = self.pid = None
+        self.location_order = None

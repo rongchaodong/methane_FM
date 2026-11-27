@@ -15,7 +15,7 @@ from encoding.dataset import EnvironmentalCollator
 from encoding.training import load_config
 from moe import data
 from moe.cache import EmbeddingCache, build_embedding_cache
-from moe.checkpoint import load_checkpoint, restore_model
+from moe.checkpoint import FORMAT_VERSION, load_checkpoint, restore_model
 from moe.model import ContinualMethaneMoE, MoELoss
 from moe.simulation import block_ids
 from moe.splits import _read_snapshot, loader_partitions, prepare_manifest, stage_manifests, training_label_statistics
@@ -173,7 +173,7 @@ def test_training_seed_and_replay_use_the_frozen_fitting_partitions(tmp_path, mo
     active, _, _, _ = stage_manifests(config["data"], ["Chamber"], "finetune", None, resume=False, replay_sources=[])
     past_data = {"active_manifest": active[0], "historical_manifests": []}
     checkpoint = tmp_path / "finetune.pt"
-    torch.save({"format_version": 2, "stage": "finetune", "progress": {"data_provenance": past_data},
+    torch.save({"format_version": FORMAT_VERSION, "stage": "finetune", "progress": {"data_provenance": past_data},
                 "effective_config": {"data": {"gather_mode": "history", "simulation_daily_start": "1979-01-01"}}},
                checkpoint)
     _chamber(tmp_path / "future.csv", [("S", 1, 2021, 5, 10), ("S", 1, 2022, 4, 11),
@@ -240,6 +240,16 @@ def test_full_simulation_ignores_debug_caps_and_resumes_exactly(tmp_path):
             assert min(segment[i]["query"].start_time.year for i in range(len(segment))) == expected
             assert segment[0]["query"].delta_lat == 1
             assert segment[0]["query"].lat in axes["Lat"]
+            shard = range(segment.shard_lengths[0])
+            native = [data.cache_query_key(segment[i]["query"]) for i in shard]
+            cache_queries = [sample["query"] for sample in segment.cache_batch(shard)]
+            assert set(native) == {data.cache_query_key(query) for query in cache_queries}
+            ordered = [(query.lat, query.lon, query.start_time) for query in cache_queries]
+            assert ordered == sorted(ordered)
+            exported = list(segment.cache_blocks(127, 0))
+            export_keys = [data.cache_query_key(row["query"]) for block in exported for row in block]
+            assert len(export_keys) == len(segment) and set(export_keys) == seen
+            assert list(segment.cache_blocks(127, 5)) == exported[5:]
         finally:
             segment.close()
 

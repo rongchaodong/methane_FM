@@ -3,12 +3,33 @@
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from datetime import datetime, timedelta
+import hashlib
 from pathlib import Path
+import re
 
 import netCDF4
 import numpy as np
 
 from .specs import DEFAULT_MAX_TOKENS, TokenBlock, normalize_longitude, time_metadata
+
+
+def driver_inventory(registry, *, hash_small=True):
+    inventory = {}
+    for driver in registry.drivers.values():
+        pattern = Path(re.sub(r"\{year[^}]*\}", "[0-9][0-9][0-9][0-9]", driver.path))
+        paths = sorted(pattern.parent.glob(pattern.name)) if "{year" in driver.path else [pattern]
+        if not paths:
+            raise FileNotFoundError(f"No environmental driver files match {driver.path}")
+        files = []
+        for path in paths:
+            stat = path.stat()
+            version = {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                       "ctime_ns": stat.st_ctime_ns, "inode": stat.st_ino}
+            if hash_small and stat.st_size <= 16 * 1024**2:
+                version["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            files.append(version)
+        inventory[driver.name] = files
+    return inventory
 
 
 def _empty(source, drivers):
@@ -101,10 +122,16 @@ class BaseEnvironmentalDataSource(ABC):
 class NetCDFDataSource(BaseEnvironmentalDataSource):
     """Cache a few file handles; only selected grid cells are read into memory."""
 
-    def __init__(self, spec, registry):
+    def __init__(self, spec, registry, sampling=None):
         super().__init__(spec, registry)
+        sampling = sampling or {}
         self._files = OrderedDict()
         self._grid = None
+        self._indices = OrderedDict()
+        self._daily_blocks = OrderedDict()
+        self._cache_days = int(sampling.get("temporal_cache_days", 512))
+        self._cache_entries = int(sampling.get("temporal_cache_entries", 64))
+        self._chunk_bytes = int(sampling.get("netcdf_chunk_cache_mib", 12) * 1024**2)
 
     def _open(self, path):
         if path in self._files:
@@ -138,6 +165,12 @@ class NetCDFDataSource(BaseEnvironmentalDataSource):
             elif not all(np.array_equal(old, new) for old, new in zip(self._grid, grid)):
                 raise ValueError(f"{path}: drivers in one source must share coordinate arrays; separate shifted grids")
             entry = {"dataset": dataset, "lat": lat, "lon": lon, "lat_bounds": lat_bounds, "lon_bounds": lon_bounds}
+            if self._chunk_bytes:
+                for driver in self.drivers:
+                    name = driver.variable or driver.name
+                    if name in dataset.variables and dataset[name].chunking() != "contiguous":
+                        _, elements, preemption = dataset[name].get_var_chunk_cache()
+                        dataset[name].set_var_chunk_cache(self._chunk_bytes, elements, preemption)
             if len(self.spec.coordinates) == 3:
                 time = dataset[self.spec.coordinates[2]]
                 if self.spec.frequency == "annual" and not hasattr(time, "units"):
@@ -181,7 +214,7 @@ class NetCDFDataSource(BaseEnvironmentalDataSource):
                                                           if date.year == year]))
                 for year in sorted({date.year for date in starts})]
 
-    def _read(self, entry, driver, positions, starts, lat_indices, lon_indices):
+    def _read(self, entry, driver, positions, starts, lat_indices, lon_indices, allow_missing_dates=False):
         dataset = entry["dataset"]
         lat_name, lon_name = self.spec.coordinates[:2]
         lat_dim, lon_dim = dataset[lat_name].dimensions[0], dataset[lon_name].dimensions[0]
@@ -189,44 +222,105 @@ class NetCDFDataSource(BaseEnvironmentalDataSource):
         dimensions = [lat_dim, lon_dim]
         if len(self.spec.coordinates) == 3:
             requested = [starts[index] for index in positions]
-            missing = [date.isoformat() for date in requested if date not in entry["time_lookup"]]
-            if missing:
+            lookup = entry["time_lookup"]
+            present = np.asarray([date in lookup for date in requested])
+            if not present.all() and not allow_missing_dates:
+                missing = [date.isoformat() for date, exists in zip(requested, present) if not exists]
                 raise ValueError(f"{driver.name}: missing complete {self.spec.frequency} records: {missing[:3]}")
             time_dim = dataset[self.spec.coordinates[2]].dimensions[0]
-            selectors[time_dim] = np.asarray([entry["time_lookup"][date] for date in requested])
+            selectors[time_dim] = np.asarray([lookup[date] for date in requested if date in lookup], dtype=int)
             dimensions.insert(0, time_dim)
         variable = dataset[driver.variable or driver.name]
         if set(variable.dimensions) != set(dimensions):
             raise ValueError(f"{driver.name}: expected native dimensions {dimensions}, found {variable.dimensions}")
-        # netCDF4 uses orthogonal indexing for one-dimensional index arrays.
-        values = np.ma.asarray(variable[tuple(selectors[dim] for dim in variable.dimensions)],
+        # Rectangular native runs use a single hyperslab read. At the date line
+        # or at a missing date, retain netCDF4's orthogonal integer indexing.
+        indices = []
+        for dim in variable.dimensions:
+            index = selectors[dim]
+            if len(index) and index[-1] - index[0] + 1 == len(index) and np.all(np.diff(index) == 1):
+                index = slice(index[0], index[-1] + 1)
+            indices.append(index)
+        values = np.ma.asarray(variable[tuple(indices)],
                                dtype=np.float32).filled(np.nan)
         values = values.transpose([variable.dimensions.index(dim) for dim in dimensions])
+        if len(dimensions) == 3 and not present.all():
+            padded = np.full((len(positions), len(lat_indices), len(lon_indices)), np.nan, dtype=np.float32)
+            padded[present] = values
+            return padded
         return values if len(dimensions) == 3 else values[None, ...]
 
-    def read_window(self, query, start_time, end_time, spatial_selection="intersects", max_tokens=None):
+    def _read_columns(self, starts, lat_indices, lon_indices, allow_missing_dates):
+        values = np.empty((len(starts), len(lat_indices), len(lon_indices), len(self.drivers)), dtype=np.float32)
+        for column, driver in enumerate(self.drivers):
+            for path, positions in self._path_groups(driver, starts):
+                values[positions, ..., column] = self._read(self._open(path), driver, positions, starts, lat_indices,
+                                                            lon_indices, allow_missing_dates)
+        return values
+
+    def _read_daily(self, starts, lat_indices, lon_indices):
+        if not self._cache_entries or len(starts) > self._cache_days:
+            return self._read_columns(starts, lat_indices, lon_indices, True)
+        key = (tuple(lat_indices), tuple(lon_indices))
+        cached = self._daily_blocks.get(key)
+        start = starts[0].toordinal()
+        end = start + len(starts)
+        if cached is not None:
+            self._daily_blocks.move_to_end(key)
+            cached_start, cached_values = cached
+            cached_end = cached_start + len(cached_values)
+            first, last = max(start, cached_start), min(end, cached_end)
+            if first < last:
+                overlap = cached_values[first - cached_start:last - cached_start]
+                if first == start and last == end:
+                    return overlap
+                leading = self._read_columns(starts[:first - start], lat_indices, lon_indices, True) if start < first else None
+                trailing = self._read_columns(starts[last - start:], lat_indices, lon_indices, True) if last < end else None
+                values = np.concatenate([part for part in (leading, overlap, trailing) if part is not None])
+                # Cache only previously requested days. A hit never triggers lookahead reads.
+                if max(end, cached_end) - min(start, cached_start) <= self._cache_days:
+                    combined = np.concatenate([part for part in (leading, cached_values, trailing) if part is not None])
+                    self._daily_blocks[key] = (min(start, cached_start), combined)
+                    return values
+            else:
+                values = self._read_columns(starts, lat_indices, lon_indices, True)
+        else:
+            values = self._read_columns(starts, lat_indices, lon_indices, True)
+        self._daily_blocks[key] = (start, values)
+        if len(self._daily_blocks) > self._cache_entries:
+            self._daily_blocks.popitem(last=False)
+        return values
+
+    def read_window(self, query, start_time, end_time, spatial_selection="intersects", max_tokens=None,
+                    *, allow_missing_dates=False):
         starts, ends = _periods(start_time, end_time, self.spec.frequency)
         if not starts:
             return _empty(self.spec.name, self.drivers)
         first_path = self._path_groups(self.drivers[0], starts)[0][0]
         first = self._open(first_path)
-        lat_indices = _axis_indices(first["lat"], first["lat_bounds"], query.lat, query.delta_lat,
-                                    self.spec.resolution[0], spatial_selection)
-        lon_indices = _axis_indices(first["lon"], first["lon_bounds"], query.lon, query.delta_lon,
-                                    self.spec.resolution[1], spatial_selection, longitude=True)
+        key = (query.lat, query.lon, query.delta_lat, query.delta_lon, spatial_selection)
+        if key in self._indices:
+            self._indices.move_to_end(key)
+            lat_indices, lon_indices = self._indices[key]
+        else:
+            lat_indices = _axis_indices(first["lat"], first["lat_bounds"], query.lat, query.delta_lat,
+                                        self.spec.resolution[0], spatial_selection)
+            lon_indices = _axis_indices(first["lon"], first["lon_bounds"], query.lon, query.delta_lon,
+                                        self.spec.resolution[1], spatial_selection, longitude=True)
+            self._indices[key] = lat_indices, lon_indices
+            if len(self._indices) > 1024:
+                self._indices.popitem(last=False)
         count = len(starts) * len(lat_indices) * len(lon_indices)
         if not count:
             return _empty(self.spec.name, self.drivers)
         if max_tokens is not None and count > max_tokens:
             raise ValueError(f"{self.spec.name}: native window needs {count} tokens, exceeding remaining max_tokens={max_tokens}; "
                              "increase the budget or reduce the query/history window")
-        columns = []
-        for driver in self.drivers:
-            values = np.empty((len(starts), len(lat_indices), len(lon_indices)), dtype=np.float32)
-            for path, positions in self._path_groups(driver, starts):
-                values[positions] = self._read(self._open(path), driver, positions, starts, lat_indices, lon_indices)
-            columns.append(values.ravel())
-        values = np.column_stack(columns)
+        if self.spec.frequency == "daily" and allow_missing_dates:
+            values = self._read_daily(starts, lat_indices, lon_indices)
+        else:
+            values = self._read_columns(starts, lat_indices, lon_indices, allow_missing_dates)
+        values = values.reshape(count, len(self.drivers))
         valid = np.isfinite(values)
         for index, driver in enumerate(self.drivers):
             if driver.categories is not None:
@@ -250,6 +344,8 @@ class NetCDFDataSource(BaseEnvironmentalDataSource):
         for entry in self._files.values():
             entry["dataset"].close()
         self._files.clear()
+        self._indices.clear()
+        self._daily_blocks.clear()
 
 
 class AnnualGlobalDataSource(BaseEnvironmentalDataSource):
@@ -265,20 +361,23 @@ class AnnualGlobalDataSource(BaseEnvironmentalDataSource):
             if len(table) != len(data):
                 raise ValueError(f"{driver.path}: duplicate annual years")
             self.tables.append(table)
+        self.available_years = sorted(set.intersection(*(set(table) for table in self.tables)))
+        self._observations = {}
 
     def read_window(self, query, start_time, end_time, spatial_selection="intersects", max_tokens=None):
-        common_years = set.intersection(*(set(table) for table in self.tables))
-        available = [year for year in common_years if datetime(year + 1, 1, 1) <= end_time]
+        available = [year for year in self.available_years if year < end_time.year]
         if not available:
             return _empty(self.spec.name, self.drivers)
         if max_tokens is not None and max_tokens < 1:
             raise ValueError(f"{self.spec.name}: max_tokens has no room for the annual global token")
         year = max(available)
-        values = np.asarray([[table[year] for table in self.tables]], dtype=np.float32)
-        metadata = np.concatenate(([0, 0, 180, 360], time_metadata([datetime(year, 1, 1)],
-                                                                 [datetime(year + 1, 1, 1)])[0]))[None].astype(np.float32)
-        return TokenBlock(self.spec.name, tuple(driver.name for driver in self.drivers), values,
-                          np.isfinite(values), metadata, np.zeros(1, dtype=bool))
+        if year not in self._observations:
+            values = np.asarray([[table[year] for table in self.tables]], dtype=np.float32)
+            times = time_metadata([datetime(year, 1, 1)], [datetime(year + 1, 1, 1)])
+            metadata = np.column_stack(([[0, 0, 180, 360]], times)).astype(np.float32)
+            self._observations[year] = TokenBlock(self.spec.name, tuple(driver.name for driver in self.drivers), values,
+                                                  np.isfinite(values), metadata, np.zeros(1, dtype=bool))
+        return self._observations[year]
 
 
 class GeoTIFFDataSource(BaseEnvironmentalDataSource):
@@ -438,7 +537,7 @@ class GeoTIFFDataSource(BaseEnvironmentalDataSource):
         self._files.clear()
 
 
-def build_data_sources(registry):
-    return {name: (GeoTIFFDataSource if spec.format == "geotiff" else
-                   AnnualGlobalDataSource if not spec.coordinates else NetCDFDataSource)(spec, registry)
-            for name, spec in registry.sources.items()}
+def build_data_sources(registry, sampling=None):
+    return {name: (GeoTIFFDataSource(spec, registry) if spec.format == "geotiff" else
+                   AnnualGlobalDataSource(spec, registry) if not spec.coordinates else
+                   NetCDFDataSource(spec, registry, sampling)) for name, spec in registry.sources.items()}

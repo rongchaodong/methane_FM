@@ -199,7 +199,7 @@ class TaskSpecificRouter(nn.Module):
 
 class ContinualMethaneMoE(nn.Module):
     def __init__(
-        self, latent_dim=128, initial_num_experts=4, expert_hidden_dims=(128, 64),
+        self, latent_dim=64, initial_num_experts=4, expert_hidden_dims=(128, 64),
         shared_hidden_dims=(128, 64), router_hidden_dims=(), activation="gelu",
         normalization="none", dropout=0.0, routing_temperature=1.0,
         signature_guided_routing=True, signature_weight=0.1, signature_epsilon=0.01,
@@ -454,7 +454,7 @@ class MoELoss(nn.Module):
 def physical_response_loss(prediction, drivers, reference, weights=None):
     if not drivers.requires_grad or not prediction.requires_grad:
         raise ValueError("Physical response supervision requires online predictions connected to raw drivers")
-    if prediction.shape[0] != drivers.shape[0] or reference.shape != drivers.shape:
+    if reference.shape != drivers.shape or (drivers.ndim > 2 and prediction.shape[0] != drivers.shape[0]):
         raise ValueError("Each physical sensitivity must match its sample and driver shape")
     gradient, = torch.autograd.grad(prediction.sum(), drivers, create_graph=True, allow_unused=True)
     if gradient is None:

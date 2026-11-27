@@ -1,19 +1,29 @@
 # Run from the repository root.
 encoder:
-  checkpoint: auto
-  expected_best_epoch: 4
-  best_metric: jepa_loss
+  checkpoint: encoding/model_save/environmental_jepa_global/best.pt
+  expected_best_epoch: null
+  best_metric: loss
   spatial_selection: intersects
-  latent_dim: 128
 
 data:
   simulation_dir: data/methane_data/simulations
   observations_dir: data/methane_data/observations
   embedding_mode: online
-  gather_mode: history
+  gather_mode: history_and_query_window
   cache_path: null
-  cache_dtype: float32
+  cache_dtype: float16
   cache_chunk_rows: 4096
+  cache_export:
+    precision: fp32
+    location_year: true
+    batch_size: 256
+    batch_sizes: {tem_emission: 512, tem_uptake: 128, memo_uptake: 64, fluxnet: 256, chamber: 128}
+    block_rows: 1024
+    block_rows_by_product: {tem_uptake: 256, memo_uptake: 192, fluxnet: 256, chamber: 128}
+    num_workers: 4
+    prefetch_factor: 1
+    pin_memory: true
+    source_cache: {netcdf_chunk_cache_mib: 32}
   split_seed: 42
   split_manifest_dir: moe/runs/splits-v2
   simulation_mode: full

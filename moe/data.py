@@ -63,6 +63,7 @@ ADAPTERS = {
 GRID_PRODUCTS = ("tem_emission", "tem_uptake", "memo_uptake")
 SPLITS = ("train", "validation", "testing")
 DATA_QUERY_VERSION = "moe-native-grid-centers-v2"
+GATHER_MODES = {"history", "query_window", "history_and_query_window"}
 
 
 def _period_end(start, period):
@@ -264,12 +265,14 @@ class GridProduct:
         return self.sample_value(time_index, grid_index, raw)
 
     def sample_value(self, time_index, grid_index, raw):
+        query = self.query(time_index, grid_index)
+        return _sample(query, raw, f"grid:{query.lat:g}:{query.lon:g}", self.product, self.options)
+
+    def query(self, time_index, grid_index):
         start = self.dates[time_index][0]
         yi, xi = divmod(grid_index, len(self.lon))
         lat, lon = self.lat[yi], self.lon[xi]
-        query = QuerySpec(lat, lon, start, _period_end(start, self.options["period"]),
-                          *self.support)
-        return _sample(query, raw, f"grid:{lat:g}:{lon:g}", self.product, self.options)
+        return QuerySpec(lat, lon, start, _period_end(start, self.options["period"]), *self.support)
 
     def tiles(self, max_bytes):
         """Describe contiguous native reads in file order."""
@@ -536,6 +539,13 @@ class MoEDatasetAdapter(Dataset):
         offset = self.ends[segment - 1] if segment else 0
         return self.segments[segment][index - offset]
 
+    def cache_batch(self, indices):
+        segment = bisect_right(self.ends, indices[0])
+        offset = self.ends[segment - 1] if segment else 0
+        native = self.segments[segment]
+        local = [index - offset for index in indices]
+        return native.cache_batch(local) if hasattr(native, "cache_batch") else [native[index] for index in local]
+
     def close(self):
         for segment in self.segments:
             if hasattr(segment, "close"):
@@ -616,17 +626,41 @@ class MoECollator:
 
     def gather_context(self, sample):
         query = sample["query"]
+        simulation = sample["product"] in GRID_PRODUCTS
+        daily_start = self.simulation_daily_start if simulation else None
+        if self.gather_mode == "history_and_query_window":
+            context = self.gatherer.gather_sequence(query, daily_start=daily_start)
+            if simulation or self._has_daily(context):
+                return context
+            return None
         window = ({"start_time": query.start_time, "end_time": query.end_time}
                   if self.gather_mode == "query_window" else {})
-        if sample["product"] in GRID_PRODUCTS:
-            context = self.gatherer.gather(query, daily_start=self.simulation_daily_start, **window)
+        context = self.gatherer.gather(query, daily_start=daily_start, **window)
+        if simulation:
             if not context.blocks:
                 raise ValueError(f"No environmental tokens for valid simulation label {query}.")
             return context
-        context = self.gatherer.gather(query, **window)
-        if any(self.gatherer.registry.sources[block.source].frequency == "daily" for block in context.blocks):
+        if self._has_daily(context):
             return context
         return None
+
+    def _has_daily(self, context):
+        return any(self.gatherer.registry.sources[block.source].frequency == "daily" for block in context.blocks)
+
+    def gather_contexts(self, samples):
+        if self.gather_mode != "history_and_query_window":
+            return [self.gather_context(sample) for sample in samples]
+        groups = defaultdict(list)
+        for index, sample in enumerate(samples):
+            groups[sample["product"] in GRID_PRODUCTS].append((index, sample["query"]))
+        result = [None] * len(samples)
+        for simulation, items in groups.items():
+            contexts = self.gatherer.gather_sequences([query for _, query in items],
+                                                      daily_start=self.simulation_daily_start if simulation else None)
+            for (index, _), context in zip(items, contexts):
+                if simulation or self._has_daily(context):
+                    result[index] = context
+        return result
 
     def __call__(self, samples):
         samples = [sample for sample in samples if sample["quality_mask"]]
@@ -642,8 +676,7 @@ class MoECollator:
             batch["latent"] = torch.stack(latents).float()
         else:
             kept, contexts = [], []
-            for sample in samples:
-                context = self.gather_context(sample)
+            for sample, context in zip(samples, self.gather_contexts(samples)):
                 if context is not None:
                     contexts.append(context)
                     kept.append(sample)
@@ -663,8 +696,8 @@ class MoECollator:
 def _collator(config, gatherer, encoder_metadata):
     mode = config.get("embedding_mode", "online")
     gather_mode = config.get("gather_mode", "history")
-    if gather_mode not in {"history", "query_window"}:
-        raise ValueError("data.gather_mode must be history or query_window.")
+    if gather_mode not in GATHER_MODES:
+        raise ValueError(f"Invalid data.gather_mode; expected one of {sorted(GATHER_MODES)}")
     if mode == "online" and gatherer is not None:
         return MoECollator(gatherer=gatherer, gather_mode=gather_mode,
                            simulation_daily_start=config.get("simulation_daily_start", "1979-01-01"))

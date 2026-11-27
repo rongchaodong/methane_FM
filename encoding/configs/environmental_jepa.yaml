@@ -41,13 +41,19 @@ registry:
         CH4_concentration: {path: Drivers/ch4-1979-2025.txt, normalization: [0.08, 0.01]}
         CO2_concentration: {path: Drivers/co2-1979-2025.txt, normalization: [390, 35]}
 sampling:
-  history_days: 14
+  history_days: 90
+  daily_start: '1979-01-01'
   spatial_selection: intersects
-  max_tokens: 5120
+  max_daily_tokens: 5120
+  static_cache_entries: 256
+  temporal_cache_entries: 64
+  temporal_cache_days: 512
+  netcdf_chunk_cache_mib: 12
 queries:
   start_time: "2018-01-01"
   end_time: "2021-01-01"
-  stride_days: 14
+  stride_days: 30
+  context_days: [1, 30]
   locations:
     - {lat: 40.5, lon: -74.5}
     - {lat: 49.75, lon: 11.25, delta_lat: 0.5, delta_lon: 1.0}
@@ -55,28 +61,77 @@ queries:
     - {lat: -1.25, lon: 36.75, delta_lat: 1.0, delta_lon: 1.0}
 dataset:
   validation_fraction: 0.2
-  future_targets:
-    - {horizon_days: 1, period: day}
-    - {horizon_days: 7, period: day, spatial_support: [0.5, 1.0]}
-    - {horizon_days: 1, period: month, spatial_support: [1.0, 1.0]}
+  target_source: era5_daily
 model:
-  hidden_dim: 128
-  latent_dim: 128
+  architecture: spatio_temporal_gru
+  spatial_embedding_dim: 64
+  gru_hidden_dim: 64
+  embedding_dim: 64
   attention_heads: 4
+  gru_num_layers: 1
+  bidirectional: false
   cross_attention_layers: 1
-  dropout: 0.2
+  dropout: 0.1
 jepa:
   ema_momentum: 0.996
   variance_weight: 0.1
+  target_weights: [1.0, 1.0]
 training:
   epochs: 4
-  batch_size: 4
+  batch_size: 2
   optimizer: adamw
   learning_rate: 0.0003
   seed: 42
   device: cuda
   cpu_threads: 2
   gradient_clip: 1.0
-  mixed_precision: false
+  mixed_precision: bf16
   log_every_steps: 20
   output_dir: encoding/model_save/environmental_jepa
+global_sampling:
+  seed: 42
+  start_time: '1979-01-01'
+  validation_start: '2021-01-01'
+  land_source: land_05
+  land_driver: clelev
+  soil_source: soil_5km
+  validity_dates: ['1980-01-15', '1995-04-15', '2010-07-15', '2020-10-15']
+  subcells_per_round: 4
+  spatial_supports: [0.0, 0.05, 0.25, 0.5, 1.0]
+  locality_degrees: 10
+  locality_centers: 32
+  queries_per_location: 1
+  aligned_fraction: 0.15
+  aligned_grids:
+    TEM:
+      path: data/methane_data/simulations/TEM_EMISSION/CH4_emission_intensity_2000.nc
+      coordinates: [latitude, longitude]
+      offset: [0.25, 0.25]
+    MeMo:
+      path: data/methane_data/simulations/MeMo_1990-2009_monthly_corrected.nc
+      coordinates: [Lat, Lon]
+  batch_sizes: {0.0: 64, 0.05: 64, 0.25: 48, 0.5: 32, 1.0: 16}
+  coalesce_batches: true
+  downstream_split_dir: moe/runs/splits-v2
+global_training:
+  epochs: 20
+  num_workers: 8
+  prefetch_factor: 2
+  pin_memory: true
+  persistent_workers: false  # Release the training reader pool before validation.
+  log_every_steps: 50
+  validate_every_steps: 0
+  checkpoint_every_steps: 500
+  output_dir: encoding/model_save/environmental_jepa_global
+global_validation:
+  seed: 100045
+  sampling_history_days: 90
+  reference_history_days: [30, 90, 180, 365]
+  scope: full
+  batch_sizes: {0.0: 128, 0.05: 128, 0.25: 96, 0.5: 64, 1.0: 32}
+  num_workers: 8
+  prefetch_factor: 2
+  pin_memory: true
+  persistent_workers: false
+  probe_queries: 0
+  diagnostic_year: 2023
