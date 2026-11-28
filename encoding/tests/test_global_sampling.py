@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import torch
 
-from encoding.sampling import GlobalQueryPlan, _interval_count, _pools, homogeneous_batches
+from encoding.sampling import GlobalQueryPlan, SHUFFLE_BLOCK_BATCHES, _interval_count, _pools, homogeneous_batches
 from encoding.specs import QuerySpec
+from encoding.training import QueryBatchSampler
 from encoding.validation import ValidationMetrics
 
 
@@ -89,8 +90,57 @@ def test_coalescing_preserves_membership_and_validation_uses_samples():
     split = ValidationMetrics(model, ("one", "thirty"))
     for rows in ([0, 1], [2, 3]):
         split.update(q[rows], {name: tensor[rows] for name, tensor in output.items()})
-    assert merged.report() == split.report()
     result = merged.report()
+    segmented = split.report()
+    combined_fields = result.keys() - {"batch_variance_penalty", "latents"}
+    assert {k: result[k] for k in combined_fields} == {k: segmented[k] for k in combined_fields}
+    for name, latent in result["latents"].items():
+        assert latent["mean_l2_norm"] == pytest.approx(segmented["latents"][name]["mean_l2_norm"])
+        assert latent["covariance_spectrum"] == pytest.approx(segmented["latents"][name]["covariance_spectrum"])
     assert result["one"] == result["thirty"] == 3.
     assert result["equal_weight_support_context"]["jepa_loss"] == 5.
     assert result["strata"]["support"]["0deg"]["samples"] == 3
+
+
+def test_batch_variance_and_population_spectrum_have_distinct_scopes():
+    model = SimpleNamespace(target_weights=torch.ones(2), variance_target=1., variance_weight=.1)
+    metrics = ValidationMetrics(model, ("one", "thirty"), grouped=False)
+    for value in (0., 4.):
+        context = torch.full((2, 2), value)
+        output = {"context_embedding": context, "targets": torch.zeros((2, 2, 2)),
+                  "predictions": torch.ones((2, 2, 2)), "variance_loss": torch.tensor(.99)}
+        metrics.update(torch.zeros((2, 9)), output)
+    result = metrics.report()
+    assert result["batch_variance_penalty"] == pytest.approx(.99)
+    assert result["global_variance_penalty"] == 0.
+    assert result["variance_loss_scope"] == "pooled_validation"
+    assert result["loss"] == result["prediction_mse"] == 1.
+    latent = result["latents"]["context"]
+    assert latent["rms"] == pytest.approx(np.sqrt(8))
+    assert latent["mean_l2_norm"] == pytest.approx(2 * np.sqrt(2))
+    assert latent["covariance_spectrum"] == pytest.approx([8, 0])
+    assert latent["effective_rank"] == 1 and latent["top_variance_fractions"] == [1, 0]
+    assert result["latents"]["predictor"]["rms"] == 1
+    assert result["latents"]["ema_target"]["rms"] == 0
+
+
+def test_global_shuffle_preserves_batches_locality_and_resume_cursor(monkeypatch):
+    plan = object.__new__(GlobalQueryPlan)
+    plan.sizes, plan.options, plan.seed = {0.: 2, .5: 2}, {"coalesce_batches": True}, 42
+    date = datetime(2001, 7, 1)
+    groups = [[QuerySpec(i - 40, lon, date, date + timedelta(days=1), width, width) for lon in (0, 1)]
+              for i in range(51) for width in ([.5] if i % 2 else [0.])]
+    monkeypatch.setattr(plan, "_groups", lambda *_: (groups, np.arange(51), np.array(["random"] * 51)))
+    original, children, counts = plan.epoch(0, shuffle=False)
+    shuffled, after, after_counts = plan.epoch(0)
+    assert shuffled != original and plan.epoch(1)[0] != shuffled
+    assert {tuple(batch) for batch in original} == {tuple(batch) for batch in shuffled}
+    assert counts == after_counts and np.array_equal(children, after)
+    assert plan.epoch(0, "validation")[0] == original
+    starts = list(range(0, len(original), SHUFFLE_BLOCK_BATCHES))
+    blocks = [original[start:start + SHUFFLE_BLOCK_BATCHES] for start in starts]
+    expected = [batch for block in sorted(blocks, key=lambda part: shuffled.index(part[0])) for batch in block]
+    assert expected == shuffled
+    sampler = QueryBatchSampler(plan.epoch(0)[0])
+    sampler.cursor = 17
+    assert list(sampler) == shuffled[17:]

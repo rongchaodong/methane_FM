@@ -7,16 +7,18 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from copy import deepcopy
+from hashlib import sha256
 from inspect import signature
 from itertools import islice
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from encoding.training import seed_everything, to_device
+from encoding.training import TrainingLog, check_run_directory, directory_lock, seed_everything, to_device
 
 from .cache import INFERENCE_DTYPES, STORAGE_DTYPES, build_embedding_cache
 from .checkpoint import load_checkpoint, restore_encoder, restore_model, restore_rng, save_checkpoint
@@ -31,7 +33,7 @@ from .model import (
     supervision,
     task_mask,
 )
-from .splits import audit_summary, loader_partitions, stage_manifests, training_label_statistics
+from .splits import DEFAULT_SPLIT_DIR, audit_summary, loader_partitions, stage_manifests, training_label_statistics
 
 
 def _device_and_amp(options):
@@ -105,6 +107,7 @@ class EpochMetrics:
         self.routing = None
         self.batches = 0
         self.optimizer_steps = 0
+        self.seconds = 0.0
         self.skipped_nonfinite_gradients = 0
         self.objective_steps = 0
         self.objectives = Counter()
@@ -239,7 +242,7 @@ class EpochMetrics:
                     result["effective_experts"][task] = math.exp(entropy)
         result.update(batches=self.batches, batches_by_task=dict(self.batch_tasks), optimizer_steps=self.optimizer_steps,
                       optimizer_steps_by_task=dict(self.optimizer_batch_tasks),
-                      skipped_nonfinite_gradients=self.skipped_nonfinite_gradients)
+                      skipped_nonfinite_gradients=self.skipped_nonfinite_gradients, seconds=self.seconds)
         if self.objective_steps:
             result.update({name: value / self.objective_steps for name, value in self.objectives.items()})
         if self.replay_samples:
@@ -406,7 +409,7 @@ def run_epoch(
     model, encoder, criterion, loader, device, amp_dtype, *,
     optimizer=None, scaler=None, options=None, replay_loaders=None, replay_state=None,
     replay_seed=0, step_offset=0, teacher=None, anchors=None, candidate=None, max_steps=None,
-    require_samples=True, stats=None, on_step=None, strict_batches=False,
+    require_samples=True, stats=None, on_step=None, on_warning=None, strict_batches=False,
 ):
     options = options or {}
     training = optimizer is not None
@@ -433,13 +436,16 @@ def run_epoch(
         }
         scaler = scaler if scaler is not None else torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
         parameters = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+    before = perf_counter()
     for raw_batch in loader:
         stats.batches += 1
         if not _usable(raw_batch):
             if strict_batches:
                 raise RuntimeError("A full simulation batch lost valid indexed supervision")
+            stats.seconds += perf_counter() - before
             if on_step is not None:
                 on_step(stats, False)
+            before = perf_counter()
             continue
         batch = to_device(raw_batch, device)
         if training:
@@ -524,11 +530,15 @@ def run_epoch(
                         stats.gradient_counts.update(finite.keys())
                 else:
                     optimizer.zero_grad(set_to_none=True)
+                    if on_warning is not None:
+                        on_warning(f"MoE skipped a non-finite gradient at batch {stats.batches}")
         stats.update(output, batch, objective, auxiliary, updated)
+        stats.seconds += perf_counter() - before
         if on_step is not None:
             on_step(stats, updated)
         if max_steps is not None and stats.optimizer_steps >= max_steps:
             break
+        before = perf_counter()
     metrics = stats.result(model.num_experts)
     if require_samples and not metrics["samples"]:
         raise RuntimeError("No valid methane supervision in this split")
@@ -589,11 +599,18 @@ def _diagnostics(model):
             **{key: value.detach().cpu().tolist() for key, value in model.signatures.diagnostics().items()}}
 
 
-def _log_event(output, event):
-    line = json.dumps(event, allow_nan=False)
-    with (output / "train.log").open("a", encoding="utf-8") as stream:
-        stream.write(line + "\n")
-    print(line, flush=True)
+def _epoch_summary(log, record, epochs):
+    def show(value):
+        return f"{value:.5g}" if value is not None else "n/a"
+
+    train, validation = record.get("train", {}), record["validation"]
+    task_summary = " ".join(
+        f"{task} {show(train.get('by_task', {}).get(task, {}).get('normalized_loss'))}/"
+        f"{show(validation.get('by_task', {}).get(task, {}).get('normalized_loss'))}" for task in TARGET_TYPES)
+    log.summary(f"Epoch {record['epoch']}/{epochs} | loss train {show(train.get('objective', train.get('data_loss')))} "
+                f"val {show(validation.get('data_loss'))} | tasks train/val {task_summary} | "
+                f"LR {record['learning_rates'][0]:.3g} | train {train.get('seconds', 0):.1f}s "
+                f"val {validation.get('seconds', 0):.1f}s | best {'yes' if record['best_checkpoint'] else 'no'}")
 
 
 def _validation_probe(loader, batch_size, batches_per_product):
@@ -623,8 +640,10 @@ def _validation_score(metrics, options):
 
 def _fit(
     model, encoder, criterion, loaders, replay, config, options, stage, resume, teacher,
-    device, amp_dtype, output, history, provenance,
+    device, amp_dtype, output, history, provenance, log=None,
 ):
+    output.mkdir(parents=True, exist_ok=True)
+    log = log or TrainingLog(output)
     epochs = options["epochs"]
     optimizer = _optimizer(model, criterion, options)
     scheduler = _scheduler(optimizer, options, epochs)
@@ -659,11 +678,17 @@ def _fit(
         if progress["best_score"] is None or score < progress["best_score"]:
             progress.update(best_score=score, best_checkpoint=str((output / "best.pt").resolve()))
             persist(output / "best.pt")
-        return score
+            return score, True
+        return score, False
 
     def evaluate_selection(epoch):
         batches = _pass_batches(probe if probe is not None else validation, seed + epoch)
-        return run_epoch(model, encoder, criterion, batches, device, amp_dtype)
+        result = run_epoch(model, encoder, criterion, batches, device, amp_dtype, strict_batches=validation.dataset.streaming)
+        if validation.dataset.streaming:
+            expected = sum(map(len, probe.batch_sampler)) if probe is not None else len(validation.dataset)
+            if result["samples"] != expected:
+                raise RuntimeError(f"MoE selection scan consumed {result['samples']} of {expected} planned labels")
+        return result
 
     def scan(loader, split, epoch, *, anchors=None):
         training = split == "train"
@@ -678,8 +703,10 @@ def _fit(
             if anchors is not None:
                 anchors.selected = saved["anchor_samples"]
                 anchors.generator.set_state(saved["anchor_rng"])
+        total = getattr(loader.batch_sampler, "total_batches", len(loader))
 
         def on_step(stats, updated):
+            log.progress(split, epoch + 1, epochs, stats.batches, total)
             if updated:
                 progress["optimizer_steps"] += 1
             steps = progress["optimizer_steps"]
@@ -693,27 +720,29 @@ def _fit(
                 if anchors is not None:
                     progress["data_scan"].update(anchor_samples=anchors.selected, anchor_rng=anchors.generator.get_state())
             if updated and log_interval and steps % log_interval == 0:
-                _log_event(output, {"stage": stage, "event": "optimizer_progress", "epoch": epoch + 1,
-                                    "batch": stats.batches, "optimizer_steps": steps,
-                                    "temperature": float(model.router.temperature),
-                                    "train": stats.result(model.num_experts)})
+                log.record({"stage": stage, "event": "optimizer_progress", "epoch": epoch + 1,
+                            "batch": stats.batches, "optimizer_steps": steps,
+                            "temperature": float(model.router.temperature), "train": stats.result(model.num_experts)})
             if validate:
                 selection_metrics = evaluate_selection(epoch)
-                score = consider(selection_metrics)
-                _log_event(output, {"stage": stage, "event": "validation_steps", "epoch": epoch + 1,
-                                    "batch": stats.batches, "optimizer_steps": steps, "score": score,
-                                    "validation": selection_metrics, "temperature": float(model.router.temperature)})
+                score, best = consider(selection_metrics)
+                log.record({"stage": stage, "event": "validation_steps", "epoch": epoch + 1,
+                            "batch": stats.batches, "optimizer_steps": steps, "score": score, "best_checkpoint": best,
+                            "validation": selection_metrics, "temperature": float(model.router.temperature)})
                 model.train()
                 criterion.train()
             if interval or validate:
                 persist(output / "last.pt")
 
         batches = _pass_batches(loader, seed + epoch, offset)
-        return run_epoch(model, encoder, criterion, batches, device, amp_dtype, stats=metrics,
-                         optimizer=optimizer if training else None, scaler=scaler, options=options,
-                         replay_loaders=replay if training else None, replay_state=replay_state, replay_seed=seed + epoch,
-                         step_offset=progress["optimizer_steps"] - metrics.optimizer_steps,
-                         teacher=teacher, anchors=anchors, on_step=on_step, strict_batches=loader.dataset.streaming)
+        result = run_epoch(model, encoder, criterion, batches, device, amp_dtype, stats=metrics,
+                           optimizer=optimizer if training else None, scaler=scaler, options=options,
+                           replay_loaders=replay if training else None, replay_state=replay_state, replay_seed=seed + epoch,
+                           step_offset=progress["optimizer_steps"] - metrics.optimizer_steps, teacher=teacher, anchors=anchors,
+                           on_step=on_step, on_warning=log.failure, strict_batches=loader.dataset.streaming)
+        if loader.dataset.streaming and result["samples"] != len(loader.dataset):
+            raise RuntimeError(f"MoE {split} consumed {result['samples']} of {len(loader.dataset)} planned labels")
+        return result
 
     for epoch in range(progress["epoch"], epochs):
         if patience and progress["stale_epochs"] >= patience:
@@ -732,6 +761,8 @@ def _fit(
         train_metrics = progress["completed_train_pass"]
         validation_metrics = scan(validation, "validation", epoch)
         selection = evaluate_selection(epoch) if probe is not None else validation_metrics
+        if probe is not None:
+            validation_metrics["seconds"] += selection["seconds"]
         score = _validation_score(selection, options)
         if score is None or not math.isfinite(score):
             raise FloatingPointError("Validation model-selection score is not finite")
@@ -747,7 +778,9 @@ def _fit(
             scheduler.step(score)
         elif scheduler is not None:
             scheduler.step()
-        record = {"event": "epoch", "stage": stage, "epoch": epoch + 1, "optimizer_steps": progress["optimizer_steps"],
+        is_best = progress["best_score"] is None or score < progress["best_score"]
+        record = {"event": "epoch", "stage": stage, "epoch": epoch + 1, "epochs": epochs,
+                  "best_checkpoint": is_best, "optimizer_steps": progress["optimizer_steps"],
                   "temperature": float(model.router.temperature), "score": score,
                   "learning_rates": [group["lr"] for group in optimizer.param_groups],
                   "train": train_metrics, "validation": validation_metrics, "signatures": _diagnostics(model)}
@@ -757,9 +790,8 @@ def _fit(
         consider(selection)
         persist(output / "last.pt")
         _export_metrics(output, history)
-        _log_event(output, {"event": "epoch", "stage": stage, "epoch": epoch + 1, "score": score,
-                            "optimizer_steps": progress["optimizer_steps"], "experts": model.num_experts,
-                            "checkpoint": str(output / "last.pt")})
+        log.record(record)
+        _epoch_summary(log, record, epochs)
     return progress.get("best_checkpoint"), progress
 
 
@@ -774,7 +806,7 @@ def _matching_window(pairs):
 
 def _continual(
     model, encoder, criterion, loaders, replay, held_out, config, options,
-    resume, previous, teacher, device, amp_dtype, output, history, provenance, cohort,
+    resume, previous, teacher, device, amp_dtype, output, history, provenance, cohort, log,
 ):
     growth = GrowthManager(max_experts=options["max_experts"], **options["growth"])
     candidate_training = options["candidate_training"]
@@ -811,15 +843,22 @@ def _continual(
     seed = options["training_seed"]
     probe = _validation_probe(validation, options["batch_size"], options["validation_probe_batches_per_product"])
 
-    def save_best(metrics):
+    def save_best(metrics, record=None):
+        seconds = 0.0
         if probe is not None:
             metrics = run_epoch(model, encoder, criterion, probe, device, amp_dtype, require_samples=False)
+            seconds = metrics["seconds"]
         score = _validation_score(metrics, options)
         if score is not None and not math.isfinite(score):
             raise FloatingPointError("Validation model-selection score is not finite")
-        if score is not None and (progress["best_score"] is None or score < progress["best_score"]):
+        improved = score is not None and (progress["best_score"] is None or score < progress["best_score"])
+        if record is not None:
+            record["best_checkpoint"] = improved
+        if improved:
             progress.update(best_score=score, best_checkpoint=str((output / "best.pt").resolve()))
             persist(output / "best.pt")
+            return True, seconds
+        return False, seconds
 
     # Candidate shuffling is independent of the live model's matching scan.
     candidate_loader = DataLoader(
@@ -827,13 +866,17 @@ def _continual(
         collate_fn=train.collate_fn, shuffle=bool(len(train.dataset)), generator=torch.Generator(),
     )
     for epoch in range(progress["epoch"], epochs):
+        started = perf_counter()
         if not progress["batch"]:
             seed_everything(seed + epoch)
         skip = progress["batch"]
         stats = progress["monitor"] or {"batches": 0, "valid_samples": 0, "ready": 0, "triggered": 0}
+        train_seconds = stats.get("seconds", 0.0)
+        validation_seconds = stats.get("validation_seconds", 0.0)
         progress["monitor"] = stats
         matching, matching_count = [], 0
         for batch_index, raw_batch in enumerate(_pass_batches(train, seed + epoch, skip), start=skip + 1):
+            log.progress("matching", epoch + 1, epochs, batch_index, len(train))
             progress["batch"] = batch_index
             if not _usable(raw_batch):
                 continue
@@ -865,6 +908,7 @@ def _continual(
             new_old = run_epoch(model, encoder, criterion, validation, device, amp_dtype, require_samples=False)
             replay_old = (run_epoch(model, encoder, criterion, held_out, device, amp_dtype, require_samples=False)
                           if held_out is not None else {"samples": 0, "data_loss": None})
+            validation_seconds += new_old["seconds"] + replay_old.get("seconds", 0.0)
             enough = (new_old["samples"] >= growth.min_validation_samples
                       and replay_old["samples"] >= growth.min_replay_samples)
             candidate = None
@@ -883,10 +927,11 @@ def _continual(
                     batches = _pass_batches(candidate_loader, candidate_seed)
 
                     def log_step(metrics, updated):
+                        log.progress("candidate", epoch + 1, epochs, metrics.batches, len(candidate_loader))
                         step = progress["optimizer_steps"] + candidate_updates + metrics.optimizer_steps
                         interval = options["log_interval_steps"]
                         if updated and interval and step % interval == 0:
-                            _log_event(output, {"stage": "continual", "event": "candidate_optimizer_progress",
+                            log.record({"stage": "continual", "event": "candidate_optimizer_progress",
                                                 "epoch": epoch + 1, "batch": batch_index, "optimizer_steps": step,
                                                 "candidate": proposal["candidate_id"],
                                                 "temperature": float(candidate.model.router.temperature),
@@ -895,7 +940,8 @@ def _continual(
                     metrics = run_epoch(candidate.model, encoder, criterion, batches, device, amp_dtype,
                                         optimizer=candidate_optimizer, scaler=candidate_scaler, options=candidate_opts,
                                         replay_loaders=replay, replay_seed=candidate_seed, step_offset=candidate_updates,
-                                        teacher=teacher, candidate=candidate, max_steps=candidate_steps, on_step=log_step)
+                                        teacher=teacher, candidate=candidate, max_steps=candidate_steps, on_step=log_step,
+                                        on_warning=log.failure)
                     candidate_training_metrics.append(metrics)
                     candidate_updates += metrics["optimizer_steps"]
                 progress["optimizer_steps"] += candidate_updates
@@ -904,6 +950,7 @@ def _continual(
                     candidate.model.router.set_temperature(float(model.router.temperature))
                     new_candidate = run_epoch(candidate.model, encoder, criterion, validation, device, amp_dtype)
                     replay_candidate = run_epoch(candidate.model, encoder, criterion, held_out, device, amp_dtype)
+                    validation_seconds += new_candidate["seconds"] + replay_candidate["seconds"]
                     validation_birth = output / f"birth-{proposal['candidate_id']}.pt"
             updated, event = growth.decide(
                 model, candidate, new_old_loss=new_old["data_loss"],
@@ -930,25 +977,47 @@ def _continual(
             history.append(record)
             if event["status"] == "accepted":
                 persist(validation_birth)
-                save_best(new_candidate)
+                _, seconds = save_best(new_candidate)
+                validation_seconds += seconds
+            stats.update(seconds=train_seconds + perf_counter() - started,
+                         validation_seconds=validation_seconds)
             persist(output / "last.pt")
             _export_metrics(output, history)
-            _log_event(output, {"stage": "continual", "event": "growth", "epoch": epoch + 1, "batch": batch_index,
-                                "status": event["status"], "experts": model.num_experts})
+            log.record(record)
 
         if matching:
             stats["incomplete_match"] = growth.observe(model, *_matching_window(matching), criterion)
         if not stats["valid_samples"]:
             stats["status"] = "pending_insufficient_data"
-        validation_metrics = run_epoch(model, encoder, criterion, validation, device, amp_dtype, require_samples=False)
+        training_time = max(0.0, train_seconds + perf_counter() - started - validation_seconds)
+        validation_metrics = run_epoch(model, encoder, criterion, validation, device, amp_dtype, require_samples=False,
+                                       on_step=lambda stats, _: log.progress("validation", epoch + 1, epochs,
+                                                                             stats.batches, len(validation)))
         progress.update(epoch=epoch + 1, batch=0, monitor={})
-        history.append({"event": "epoch", "stage": "continual", "epoch": epoch + 1,
-                        "cohort": cohort, "monitor": stats, "validation": validation_metrics,
-                        "optimizer_steps": progress["optimizer_steps"], "temperature": float(model.router.temperature),
-                        "expert_count": model.num_experts, "signatures": _diagnostics(model)})
-        save_best(validation_metrics)
+        updates = [metrics for row in history if row.get("cohort") == cohort and row.get("epoch") == epoch + 1
+                   for metrics in row.get("candidate_train", []) if metrics.get("samples")]
+        train_metrics = {"seconds": training_time}
+        if updates:
+            train_metrics["objective"] = (sum(part["objective"] * part["batches"] for part in updates)
+                                          / sum(part["batches"] for part in updates))
+            by_task = train_metrics["by_task"] = {}
+            for task in TARGET_TYPES:
+                task_rows = [part["by_task"][task] for part in updates if task in part["by_task"]]
+                if task_rows:
+                    by_task[task] = {"normalized_loss": sum(row["normalized_loss"] * row["samples"] for row in task_rows)
+                                     / sum(row["samples"] for row in task_rows)}
+        record = {"event": "epoch", "stage": "continual", "epoch": epoch + 1, "epochs": epochs,
+                  "cohort": cohort, "monitor": stats, "train": train_metrics, "train_scope": "candidate_passes",
+                  "validation": validation_metrics, "learning_rates": [group["lr"] for group in growth_optimizer.param_groups],
+                  "optimizer_steps": progress["optimizer_steps"], "temperature": float(model.router.temperature),
+                  "expert_count": model.num_experts, "signatures": _diagnostics(model)}
+        history.append(record)
+        _, seconds = save_best(validation_metrics, record)
+        validation_metrics["seconds"] += validation_seconds + seconds
         persist(output / "last.pt")
         _export_metrics(output, history)
+        log.record(record)
+        _epoch_summary(log, record, epochs)
     return {"checkpoint": str(output / "last.pt"), "best_checkpoint": progress.get("best_checkpoint"),
             "experts": model.num_experts, "history": history}
 
@@ -970,7 +1039,7 @@ TRAINING_DEFAULTS = {
     "expert_weight": 0.0, "physical_response_weight": 0.0, "calibration_sources": [], "anchor_count": 32,
     "output_dir": "moe/runs", "temperature_schedule": {"kind": "fixed"}, "validation_weighting": "sample_equal",
     "validation_interval_steps": 0, "validation_probe_batches_per_product": 0, "checkpoint_interval_steps": 10000,
-    "log_interval_steps": 1000, "gradient_diagnostic_interval_steps": 1000, "task_gradient_cosine": False,
+    "log_interval_steps": 0, "gradient_diagnostic_interval_steps": 1000, "task_gradient_cosine": False,
     "replay": {}, "distillation_weight": 0.0,
 }
 CONTINUAL_DEFAULTS = {
@@ -981,7 +1050,7 @@ CONTINUAL_DEFAULTS = {
 DATA_DEFAULTS = {
     "simulation_dir": "data/methane_data/simulations", "observations_dir": "data/methane_data/observations",
     "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_dtype": "float32",
-    "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": "moe/runs/splits-v2",
+    "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": DEFAULT_SPLIT_DIR,
     "simulation_mode": "full", "simulation_split_mode": "temporal", "simulation_spatial_block_degrees": 5,
     "simulation_date_range": ["1979-01-01", "9999-01-01"], "simulation_tile_mib": 16,
     "simulation_daily_start": "1979-01-01", "samples_per_simulation_source": {"train": 12000, "validation": 3000},
@@ -1127,10 +1196,18 @@ def _without_cache_runtime(data):
     return saved
 
 
-def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *, prepare_data=False, build_cache=False):
+def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *, prepare_data=False, build_cache=False,
+                 from_scratch=False):
     """Fit one stage, inspect its frozen partitions, or resume an offline embedding build."""
     if stage not in STAGE_SOURCES:
         raise ValueError(f"Unknown MoE training stage: {stage}")
+    if (checkpoint and resume) or (prepare_data and build_cache):
+        raise ValueError("Choose one checkpoint source and one execution mode")
+    fitting = not (prepare_data or build_cache)
+    if from_scratch and (stage != "finetune" or not fitting or checkpoint or resume):
+        raise ValueError("--from-scratch is only for an independent finetune training run")
+    if stage == "finetune" and fitting and not (checkpoint or resume or from_scratch):
+        raise ValueError("Finetune requires --checkpoint or --resume. Use --from-scratch for an independent observation experiment")
     encoder_options, model_options, data, options = _settings(config, stage)
     stage_data = config.get("training", {}).get(stage, {}).get("data", {})
     explicit_window = "gather_mode" in (config.get("data", {}) | stage_data)
@@ -1188,6 +1265,10 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             if key != "routing_temperature" and _serialize_config(value) != model.config[key]:
                 raise ValueError(f"MoE checkpoint topology or behavior conflicts with moe.{key}")
         normalization_source = past_settings["label_normalization"]["training_manifest"]
+        known_refs = [active[0], *(ref for ref, _ in split_history)]
+        if (normalization_source not in known_refs
+                or model.label_normalization.statistics != past_settings["label_normalization"]["tasks"]):
+            raise ValueError("Prior checkpoint label normalization does not match its frozen Training lineage")
     else:
         model_options = {"latent_dim": encoder.latent_dim, **model_options}
         model = ContinualMethaneMoE(**model_options, label_normalization=training_label_statistics(active)).to(device)
@@ -1213,13 +1294,23 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     gatherer = encoder.make_gatherer() if any(item["embedding_mode"] == "online" for item in all_data) else None
     output = Path(output_dir or (Path(resume).parent if resume else
                                 config.get("training", {}).get(stage, {}).get("output_dir",
-                                    Path(options["output_dir"]) / stage)))
-    output.mkdir(parents=True, exist_ok=True)
+                                    Path(options["output_dir"]) / ("finetune_from_scratch" if from_scratch else stage))))
+    if resume:
+        lineage = past_settings.get("lineage")
+        if not lineage:
+            raise ValueError("Resume requires the saved MoE model and normalization lineage")
+    elif checkpoint:
+        lineage = {"kind": "inherited", "parent": {"path": str(Path(checkpoint).resolve()),
+                                                    "sha256": sha256(Path(checkpoint).read_bytes()).hexdigest(),
+                                                    "stage": payload["stage"]}}
+    else:
+        lineage = {"kind": "observation_from_scratch" if from_scratch else "simulation_from_scratch"}
     replay_config = {name: pool | {"data": _without_cache_runtime(
                         {key: data_by_pool[name][key] for key in sorted(CACHE_OPTIONS)})}
                      if name in data_by_pool else pool for name, pool in options["replay"].items()}
     effective = _serialize_config({
         "stage": stage,
+        "lineage": lineage,
         "source_checkpoint": past_settings["source_checkpoint"] if resume else str(Path(checkpoint).resolve()) if checkpoint else None,
         "encoder": {**encoder.provenance, "frozen": True},
         "moe": {**model.config, "routing_type": "dense"},
@@ -1233,11 +1324,13 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         "best_validation": {"metric": "weighted_normalized_mse", "weighting": options["validation_weighting"],
                             "batches_per_product": options["validation_probe_batches_per_product"]},
     })
-    if resume and (effective | {"training": effective["training"] | {"output_dir": past_settings["training"]["output_dir"]}}
-                   != past_settings):
+    runtime_keys = {"output_dir", "log_interval_steps", "checkpoint_interval_steps"}
+    resume_training = {key: value for key, value in effective["training"].items() if key not in runtime_keys}
+    saved_training = {key: value for key, value in past_settings["training"].items() if key not in runtime_keys} if resume else {}
+    if resume and (effective | {"training": resume_training}) != (past_settings | {"training": saved_training}):
         changed = [key for key in effective if key != "training" and effective[key] != past_settings.get(key)]
         changed.extend(f"training.{key}" for key, value in effective["training"].items()
-                       if key != "output_dir" and value != past_settings["training"].get(key))
+                       if key not in runtime_keys and value != past_settings["training"].get(key))
         raise ValueError(f"Resume requires the saved effective configuration; changed: {', '.join(changed)}")
     previous = payload if payload and stage == payload["stage"] == "continual" and not resume else None
     history = list(payload["progress"].get("history", [])) if resume or previous else []
@@ -1249,6 +1342,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         opened.extend(pair)
         return pair
 
+    log = TrainingLog(output)
     try:
         loaders = make_loaders(data, loader_partitions([active]))
         replay = {}
@@ -1266,23 +1360,44 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             provenance["growth_validation"] = held_out.dataset.provenance
         if resume and provenance != past_data:
             raise ValueError("Training data provenance changed since the checkpoint was saved")
-        if stage != "continual":
-            for loader in loaders:
-                if not all(product["valid_labels"] for product in loader.dataset.provenance["products"].values()):
-                    split = loader.dataset.provenance["split"]
-                    raise ValueError(f"Every active product requires valid labels in the {split} partition")
-        temporary = output / ".effective_config.json.tmp"
-        temporary.write_text(json.dumps(effective, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(output / "effective_config.json")
-        if stage == "continual":
-            cohort = sum(manifest["settings"]["kind"] != "simulation" for _, manifest in split_history)
-            return _continual(model, encoder, criterion, loaders, replay, held_out, effective, options,
-                              payload if resume else None, previous, teacher, device, amp_dtype,
-                              output, history, provenance, cohort)
-        best, _ = _fit(model, encoder, criterion, loaders, replay, effective, options, stage,
-                       payload if resume else None, teacher, device, amp_dtype, output, history, provenance)
-        return {"checkpoint": str(output / "last.pt"), "best_checkpoint": best, "history": history}
+        data_mode = data["simulation_mode"] if stage == "pretrain" else "observation"
+        with directory_lock(output, ".training.lock"):
+            check_run_directory(output, resume)
+            for role, loader in zip(("train", "validation"), loaders):
+                identity = loader.dataset.provenance
+                counts = [product["valid_labels"] for product in identity["products"].values()]
+                if (identity["split"] != role or len(loader.dataset) != sum(counts)
+                        or identity["manifests"] != [active[0]]
+                        or identity["data_modes"] != {active[0]["sha256"]: data_mode}
+                        or loader.dataset.streaming != (data_mode == "full")):
+                    raise ValueError(f"MoE {role} loader does not match the frozen manifest members, role, or mode")
+                if stage != "continual" and (not counts or not all(counts)):
+                    raise ValueError(f"Every active product requires valid labels in the {role} partition")
+            temporary = output / ".effective_config.json.tmp"
+            temporary.write_text(json.dumps(effective, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(output / "effective_config.json")
+            log.record({"event": "startup", "effective_config": effective, "data_provenance": provenance,
+                        "resume": str(resume) if resume else None})
+            log.summary(f"MoE {stage} | {options['epochs']} epochs | {lineage['kind']} | {device} "
+                        f"{effective['training']['mixed_precision']} | {output.resolve()}")
+            log.summary(f"Model {json.dumps(effective['moe'], sort_keys=True)}")
+            log.summary(f"{data_mode.title()} manifest {active[0]['path']} | SHA-256 {active[0]['sha256']} | "
+                        f"train {len(loaders[0].dataset):,} val {len(loaders[1].dataset):,}")
+            log.summary(f"Encoder weights {encoder.provenance['weights_sha256']} | "
+                        f"normalization Training manifest {normalization_source['sha256']}")
+            if stage == "continual":
+                cohort = sum(manifest["settings"]["kind"] != "simulation" for _, manifest in split_history)
+                return _continual(model, encoder, criterion, loaders, replay, held_out, effective, options,
+                                  payload if resume else None, previous, teacher, device, amp_dtype,
+                                  output, history, provenance, cohort, log)
+            best, _ = _fit(model, encoder, criterion, loaders, replay, effective, options, stage,
+                           payload if resume else None, teacher, device, amp_dtype, output, history, provenance, log)
+            return {"checkpoint": str(output / "last.pt"), "best_checkpoint": best, "history": history}
+    except Exception as error:
+        log.failure(f"MoE failed in {output}: {error}")
+        raise
     finally:
+        log.clear()
         for loader in opened:
             loader.dataset.close()
             cache = loader.collate_fn.cache

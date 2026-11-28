@@ -7,7 +7,7 @@ encoder:
 data:
   gather_mode: history
   split_seed: 42
-  split_manifest_dir: moe/runs/splits-debug-v2
+  split_manifest_dir: moe/runs/splits-debug-v3
   simulation_mode: debug
   simulation_split_mode: temporal
   simulation_date_range: ['1999-01-01', '2004-01-01']

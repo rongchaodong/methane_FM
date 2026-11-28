@@ -1,6 +1,6 @@
 # Run from the repository root.
 encoder:
-  checkpoint: encoding/model_save/environmental_jepa_global/best.pt
+  checkpoint: encoding/model_save/environmental_jepa_global_v3/encoder_best.pt
   expected_best_epoch: null
   best_metric: loss
   spatial_selection: intersects
@@ -25,7 +25,7 @@ data:
     pin_memory: true
     source_cache: {netcdf_chunk_cache_mib: 32}
   split_seed: 42
-  split_manifest_dir: moe/runs/splits-v2
+  split_manifest_dir: moe/runs/splits-v3
   simulation_mode: full
   simulation_split_mode: temporal
   simulation_date_range: ['1979-01-01', '9999-01-01']
@@ -84,7 +84,7 @@ training:
     temperature_schedule: {kind: fixed}
     validation_weighting: sample_equal
     checkpoint_interval_steps: 10000
-    log_interval_steps: 1000
+    log_interval_steps: 0
     gradient_diagnostic_interval_steps: 1000
     task_gradient_cosine: false
     distillation_weight: 0.0

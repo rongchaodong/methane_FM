@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import netCDF4
 import numpy as np
 import pytest
@@ -5,6 +7,7 @@ import rasterio
 from rasterio.warp import transform
 
 from encoding import DataSourceSpec, DriverRegistry, DriverSpec, QuerySpec, build_data_sources
+from encoding.training import load_config
 
 
 def query(lat, lon, height=0, width=0):
@@ -47,6 +50,27 @@ def test_netcdf_intersection_dateline_and_pole(tmp_path):
         assert read(reader, query(90, -180)).values.item() == 2
         assert read(reader, query(89.875, 179.875)).values.item() == 2
         assert read(reader, query(89.875, 179.875, .002, .002)).values[:, 0].tolist() == [1, 2, 6, 7]
+    finally:
+        reader.close()
+
+
+def test_registered_coarse_drivers_keep_native_indices_across_antimeridian_and_poles():
+    specs = load_config("encoding/configs/environmental_jepa.yaml")["registry"]["sources"]
+    land = next(spec for spec in specs if spec["name"] == "land_05")
+    if not all(Path(options["path"]).is_file() for options in land["drivers"].values()):
+        pytest.skip("Local coarse static drivers are required for the real registration regression")
+    registry = DriverRegistry.from_dict({"sources": [land]})
+    reader = build_data_sources(registry)["land_05"]
+    try:
+        block = read(reader, query(65.25, -180, .5, 1.0))
+        np.testing.assert_array_equal(block.metadata[:, :4], [[65.25, -179.75, .5, .5], [65.25, 179.75, .5, .5]])
+        for column, driver in enumerate(reader.drivers):
+            with netCDF4.Dataset(driver.path) as dataset:
+                expected = dataset[driver.name][310, [0, 719]].filled(np.nan)
+                np.testing.assert_array_equal(block.values[:, column], expected)
+        for latitude, center in ((-90, -89.75), (90, 89.75)):
+            token = read(reader, query(latitude, 179.75))
+            np.testing.assert_array_equal(token.metadata[0, :4], [center, 179.75, .5, .5])
     finally:
         reader.close()
 

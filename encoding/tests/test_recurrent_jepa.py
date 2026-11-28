@@ -1,9 +1,12 @@
 from datetime import datetime, timedelta
+from hashlib import sha256
+import json
 
 import netCDF4
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from encoding import (
     DataSourceSpec, DriverRegistry, DriverSpec, EnvironmentalCollator, EnvironmentalJEPA,
@@ -179,7 +182,8 @@ def test_resume_keeps_optimizer_cursor_and_rng(environment, tmp_path):
         "dataset": {"target_source": "era5_daily", "validation_fraction": 0},
         "model": {"architecture": "spatio_temporal_gru", "spatial_embedding_dim": 8, "gru_hidden_dim": 8,
                   "embedding_dim": 8, "attention_heads": 2, "dropout": .2},
-        "training": {"epochs": 1, "batch_size": 2, "device": "cpu", "cpu_threads": 2, "checkpoint_every_steps": 1},
+        "training": {"epochs": 1, "batch_size": 2, "device": "cpu", "cpu_threads": 2, "checkpoint_every_steps": 1,
+                     "deterministic": True},
     }
     reference = run_training(config, tmp_path / "reference")
     interrupted = run_training(config, tmp_path / "interrupted", max_steps=1)
@@ -188,6 +192,121 @@ def test_resume_keeps_optimizer_cursor_and_rng(environment, tmp_path):
     full, restored = [torch.load(result["checkpoint_path"], weights_only=True) for result in (reference, resumed)]
     for key, state in full["model"].items():
         torch.testing.assert_close(state, restored["model"][key], rtol=0, atol=0)
+    assert full["optimizer"]["param_groups"] == restored["optimizer"]["param_groups"]
+    for key, state in full["optimizer"]["state"].items():
+        torch.testing.assert_close(state, restored["optimizer"]["state"][key], rtol=0, atol=0)
+    assert full["rng"]["numpy"] == restored["rng"]["numpy"] and full["rng"]["python"] == restored["rng"]["python"]
+    assert torch.equal(full["rng"]["torch"], restored["rng"]["torch"])
+    assert restored["resume_options"]["deterministic"] and restored["resume_options"]["cpu_threads"] == 2
+
+
+@pytest.mark.parametrize("args", [
+    ["--global", "--plan-epochs", "4"], ["--plan-global", "--epochs", "4"],
+    ["--plan-global", "--resume", "last.pt"], ["--plan-global", "--max-steps", "4"], ["--epochs", "0"],
+])
+def test_jepa_rejects_conflicting_plan_and_training_flags(args):
+    from encoding.train_environmental_jepa import main
+
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+
+
+def test_jepa_cli_epoch_limit_best_export_and_validation_drop(environment, tmp_path, monkeypatch, capsys):
+    import encoding.training as training
+    from encoding.model import weights_fingerprint
+    from encoding.train_environmental_jepa import main
+    from moe.encoder import load_environmental_encoder
+
+    gatherer, _ = environment
+    config = {
+        "registry": gatherer.registry.to_dict(), "sampling": {"history_days": 30, "daily_start": "2019-12-01"},
+        "dataset": {"target_source": "era5_daily"},
+        "model": {"architecture": "spatio_temporal_gru", "spatial_embedding_dim": 8, "gru_hidden_dim": 8,
+                  "embedding_dim": 8, "attention_heads": 2, "dropout": .2},
+        "training": {"epochs": 4, "batch_size": 2, "device": "cpu", "cpu_threads": 2, "checkpoint_every_steps": 1},
+        "global_training": {"epochs": 20}, "global_sampling": {},
+        "global_validation": {"dynamic_diagnostics": False},
+    }
+
+    class Plan:
+        sizes = {0.: 2}
+        fingerprint = "test-plan"
+        validation_provenance = {"bounds": {"train": ["2019-12-01", "2020-02-01"]}}
+        validation_summary = {"queries": 2, "uncovered_coarse_cells": []}
+        validation_groups = [[at("2020-03-01", "2020-03-02"), at("2020-03-02", "2020-03-03")]]
+        children, subcells = [1], [1]
+
+        def __init__(self, registry, sampling, options, target_source, validation):
+            self.options = options
+
+        def freeze_validation(self, path, **_):
+            text = b"test-validation"
+            path.write_bytes(text)
+            return self.validation_groups, sha256(text).hexdigest()
+
+        def epoch(self, _):
+            return [[at("2020-01-01", "2020-01-02"), at("2020-01-02", "2020-01-03")]], [1], {}
+
+    monkeypatch.setattr(training, "GlobalQueryPlan", Plan)
+    evaluate = training.evaluate_jepa
+    epoch_scores = iter((1., 2., 0.))
+
+    def score(*args, **kwargs):
+        report = evaluate(*args, **kwargs)
+        report["loss"] = next(epoch_scores)
+        if report["loss"] == 0.:
+            report["dropped_samples"] = 1
+            report["samples"] -= 1
+        return report
+
+    monkeypatch.setattr(training, "evaluate_jepa", score)
+    path, output = tmp_path / "config.yaml", tmp_path / "run"
+    path.write_text(yaml.safe_dump(config))
+    args = ["--config", str(path), "--global", "--output-dir", str(output)]
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "conflict" in capsys.readouterr().err
+    run = main(args + ["--epochs", "2"])
+    assert run["optimizer_steps"] == 2
+    assert {p.name for p in output.glob("*.pt")} == {
+        "epoch_001.pt", "epoch_002.pt", "best.pt", "last.pt", "encoder_best.pt", "encoder_last.pt"}
+    exports = [torch.load(output / f"encoder_{suffix}.pt", weights_only=True) for suffix in ("best", "last")]
+    for epoch, export in enumerate(exports, 1):
+        payload = torch.load(output / f"epoch_{epoch:03d}.pt", weights_only=True)
+        provenance = export["provenance"]
+        assert payload["effective_config"]["epoch_limit"] == 2
+        assert payload["effective_config"]["training"]["epochs"] == 2
+        assert payload["epoch"] == provenance["epoch"] == provenance["optimizer_step"] == epoch
+        assert {name.split(".")[0] for name in payload["model"]} == {"online_encoder", "target_encoder", "predictor"}
+        assert provenance["weight_type"] == "online"
+        assert provenance["weights_sha256"] == weights_fingerprint(export["state_dict"])
+        assert provenance["checkpoint_sha256"] == sha256((output / provenance["checkpoint"]).read_bytes()).hexdigest()
+    frozen = load_environmental_encoder({"checkpoint": output / "encoder_best.pt", "expected_best_epoch": 1,
+                                          "best_metric": "loss"})
+    assert frozen.provenance["optimizer_step"] == 1 and frozen.provenance["best_metric_value"] == 1.
+    loaded_last = load_environmental_encoder({"checkpoint": output / "encoder_last.pt", "expected_best_epoch": None,
+                                               "best_metric": "loss"})
+    assert loaded_last.provenance["best_metric_value"] is None
+
+    terminal = capsys.readouterr().out
+    assert "Epoch 1/2" in terminal and "Epoch 2/2" in terminal and "Epoch 3/" not in terminal
+    assert '"event"' not in terminal and "\r" not in terminal
+    log = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+    assert [row["event"] for row in log] == ["startup", "sampling", "epoch", "sampling", "epoch"]
+    assert log[-1]["train"]["variance_loss_scope"] == "per_training_batch"
+    assert log[-1]["validation"]["variance_loss_scope"] == "pooled_validation"
+    assert log[-1]["validation"]["strata"]["context"]["1day"]["samples"] == 2
+
+    best = sha256((output / "best.pt").read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="validation lost 1 of 2"):
+        main(args + ["--resume", str(output / "last.pt"), "--epochs", "3"])
+    assert not (output / "epoch_003.pt").exists()
+    failed = torch.load(output / "last.pt", weights_only=True)
+    assert failed["current_epoch"] == 3 and failed["epoch"] == 2 and failed["pass_state"]["batches"] == 1
+    assert sha256((output / "best.pt").read_bytes()).hexdigest() == best
+    with pytest.raises(ValueError, match="already contains weights"):
+        main(args + ["--epochs", "1"])
 
 
 def test_moe_uses_recurrent_current_window_and_versions_cache(environment, tmp_path):

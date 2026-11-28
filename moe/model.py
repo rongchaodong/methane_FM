@@ -55,16 +55,27 @@ def _mlp(input_dim, hidden_dims, output_dim, activation, normalization, dropout)
 
 
 class SignatureManager(nn.Module):
+    statistics = ("weight", "mean", "m2")
+
     def __init__(self, num_experts, latent_dim, anchor_count, epsilon):
         super().__init__()
         self.epsilon = epsilon
-        self.register_buffer("weight", torch.zeros(2, num_experts))
-        self.register_buffer("mean", torch.zeros(2, num_experts, latent_dim))
+        self.register_buffer("weight", torch.zeros(2, num_experts, dtype=torch.float64))
+        self.register_buffer("mean", torch.zeros(2, num_experts, latent_dim, dtype=torch.float64))
         self.register_buffer("m2", torch.zeros_like(self.mean))
         self.register_buffer("anchors", torch.zeros(2, anchor_count, latent_dim))
         self.register_buffer("anchor_mask", torch.zeros(2, anchor_count, dtype=torch.bool))
         self.register_buffer("fingerprint", torch.zeros(2, num_experts, anchor_count))
         self.anchor_metadata = [None, None]
+
+    def _apply(self, fn, recurse=True):
+        statistics = {name: getattr(self, name) for name in self.statistics}
+        super()._apply(fn, recurse)
+        for name, value in statistics.items():
+            current = getattr(self, name)
+            if current.dtype != torch.float64:
+                setattr(self, name, value.to(device=current.device))
+        return self
 
     def get_extra_state(self):
         return self.anchor_metadata
@@ -83,9 +94,9 @@ class SignatureManager(nn.Module):
 
     def distances(self, latent):
         # Keep small variances and distances in FP32 under autocast.
-        dtype = torch.promote_types(latent.dtype, self.mean.dtype)
-        deviation = latent.to(dtype)[:, None, None, :] - self.mean
-        distance = (deviation.square() / (self.variance + self.epsilon)).mean(dim=-1)
+        dtype = torch.promote_types(latent.dtype, torch.float32)
+        deviation = latent.to(dtype)[:, None, None, :] - self.mean.to(dtype)
+        distance = (deviation.square() / (self.variance.to(dtype) + self.epsilon)).mean(dim=-1)
         return distance.masked_fill(~self.initialized, 0)
 
     @torch.no_grad()

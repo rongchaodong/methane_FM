@@ -25,7 +25,8 @@ from .simulation import (
 from .model import TARGET_TYPES
 
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+DEFAULT_SPLIT_DIR = "moe/runs/splits-v3"
 SIGN_COUNTS = ("positive", "negative", "zero", "missing")
 
 
@@ -39,22 +40,50 @@ def _read_snapshot(path, expected=None):
     manifest = json.loads(data)
     if manifest.get("format_version") != FORMAT_VERSION:
         raise ValueError(f"Unsupported split manifest version: {path}. Prepare splits in a new manifest directory.")
+    digest = sha256(_json_bytes({key: value for key, value in manifest.items() if key != "content_sha256"})).hexdigest()
+    if manifest.get("content_sha256") != digest:
+        raise ValueError(f"Split manifest content hash mismatch: {path}")
     ref = {"id": manifest["settings"]["id"], "path": str(path.resolve()),
            "sha256": sha256(data).hexdigest()}
     if expected is not None and ref != expected:
         raise ValueError(f"Split manifest changed since checkpoint creation: {path}")
+    settings = manifest["settings"]
+    simulation = settings["kind"] == "simulation"
+    full = simulation and settings["simulation_mode"] == "full"
+    if settings.get("data_query_version") != DATA_QUERY_VERSION or (simulation and settings["simulation_mode"] not in {"full", "debug"}):
+        raise ValueError(f"Invalid split manifest mode or Query version: {path}")
+    if settings["inputs"].keys() != manifest["products"].keys():
+        raise ValueError(f"Split manifest products differ from its inputs: {path}")
     for product, data in manifest["products"].items():
-        if "bitmap" in data:
+        if set(data["splits"]) != set(FIT_SPLITS if simulation else SPLITS) or ("bitmap" in data) != full:
+            raise ValueError(f"Invalid split roles or full/debug membership for {product}: {path}")
+        shards = []
+        for role, part in data["splits"].items():
+            if full:
+                shards.extend(part["shards"])
+                count = sum(row["labels"] for row in part["shards"])
+                if data["years"] is not None:
+                    years = data["years"][role]
+                    by_year = data["input_stats"]["by_year"]
+                    if count != sum(by_year[str(year)].get(role, 0) for year in years) or any(
+                        shard["tile"][0] is not None and shard["tile"][0] not in years for shard in part["shards"]
+                    ):
+                        raise ValueError(f"Invalid simulation year assignment for {product}/{role}: {path}")
+            else:
+                count = len(part["members"])
+            if count != part["stats"]["valid_labels"]:
+                raise ValueError(f"Split manifest member count mismatch for {product}/{role}: {path}")
+        if full:
             bitmap = data["bitmap"]
-            verify_bitmap(path.parent / "indices" / bitmap["file"], bitmap)
-            if any(_file_metadata(Path(file["path"])) != file for file in manifest["settings"]["inputs"][product]["files"]):
+            verify_bitmap(path.parent / "indices" / bitmap["file"], bitmap, shards)
+            if any(_file_metadata(Path(file["path"])) != file for file in settings["inputs"][product]["files"]):
                 raise ValueError(f"Frozen simulation input changed: {product}")
     return ref, manifest
 
 
 def _publish(path, manifest):
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = _json_bytes(manifest)
+    data = _json_bytes({**manifest, "content_sha256": sha256(_json_bytes(manifest)).hexdigest()})
     with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -145,6 +174,8 @@ def _debug_simulation(settings, block_lists):
             stats.update(native_candidates=len(cells) * (len(grid.dates) if periods is None else len(periods)),
                          assigned_blocks=len(np.unique(blocks[cells])))
             partitions[split] = {"members": members, "stats": stats}
+        if product == "tem_uptake":
+            raw_counts["training_native_signs"] = partitions["train"]["stats"]["raw_signs"]
         products[product] = {"source": options["source"], "task": options["target_type"],
                              "splits": partitions, "input_stats": raw_counts, "years": year_roles}
     return products
@@ -402,7 +433,7 @@ def prepare_manifest(config, sources, stage, history=(), expected=None):
         name = f"continual_{cohort}"
     else:
         name = kind
-    path = Path(expected["path"]) if expected else Path(config.get("split_manifest_dir", "moe/runs/splits-v2")) / f"{name}.json"
+    path = Path(expected["path"]) if expected else Path(config.get("split_manifest_dir", DEFAULT_SPLIT_DIR)) / f"{name}.json"
     seed, width = int(config.get("split_seed", 42)), float(config.get("simulation_spatial_block_degrees", 5))
     if seed < 0 or not 0.5 <= width < 180:
         raise ValueError("Expected split_seed >= 0 and spatial block degrees in [0.5, 180).")
@@ -549,12 +580,13 @@ def loader_partitions(snapshots, names=None):
     grids = {}
     for split in FIT_SPLITS:
         segments = []
-        provenance = {"split": split, "flux_unit": FLUX_UNIT, "manifests": [], "products": {}}
+        provenance = {"split": split, "flux_unit": FLUX_UNIT, "manifests": [], "products": {}, "data_modes": {}}
         for ref, manifest in snapshots:
             selected = set(manifest["products"]) if names is None else set(names) & manifest["products"].keys()
             if not selected:
                 continue
             provenance["manifests"].append(ref)
+            provenance["data_modes"][ref["sha256"]] = manifest["settings"]["simulation_mode"] or "observation"
             for product in sorted(selected):
                 data = manifest["products"][product]
                 partition = data["splits"][split]
@@ -562,9 +594,9 @@ def loader_partitions(snapshots, names=None):
                     "target_type": data["task"], "valid_labels": 0,
                 })
                 if "bitmap" in data:
-                    name = (ref["id"], product)
+                    name = (ref["sha256"], product)
                     if name not in grids:
-                        grids[name] = open_grid(product, manifest["settings"]["inputs"][product], data["input_stats"])
+                        grids[name] = open_grid(product, manifest["settings"]["inputs"][product])
                     bitmap = Path(ref["path"]).parent / "indices" / data["bitmap"]["file"]
                     segment = SimulationSplit(grids[name], bitmap, partition["shards"])
                     metadata["valid_labels"] += len(segment)

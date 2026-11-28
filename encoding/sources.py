@@ -13,7 +13,7 @@ import numpy as np
 from .specs import DEFAULT_MAX_TOKENS, TokenBlock, normalize_longitude, time_metadata
 
 
-def driver_inventory(registry, *, hash_small=True):
+def driver_inventory(registry, *, hash_small=True, sample_large=False):
     inventory = {}
     for driver in registry.drivers.values():
         pattern = Path(re.sub(r"\{year[^}]*\}", "[0-9][0-9][0-9][0-9]", driver.path))
@@ -27,6 +27,14 @@ def driver_inventory(registry, *, hash_small=True):
                        "ctime_ns": stat.st_ctime_ns, "inode": stat.st_ino}
             if hash_small and stat.st_size <= 16 * 1024**2:
                 version["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            elif sample_large:
+                block_size = 64 * 1024
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for offset in (0, (stat.st_size - block_size) // 2, stat.st_size - block_size):
+                        stream.seek(offset)
+                        digest.update(stream.read(block_size))
+                version["sample_sha256"] = digest.hexdigest()
             files.append(version)
         inventory[driver.name] = files
     return inventory
@@ -142,8 +150,12 @@ class NetCDFDataSource(BaseEnvironmentalDataSource):
         dataset = netCDF4.Dataset(path)
         try:
             lat_name, lon_name = self.spec.coordinates[:2]
-            lat = np.asarray(dataset[lat_name][:], dtype=float)
-            lon = normalize_longitude(np.asarray(dataset[lon_name][:], dtype=float))
+            dy, dx = self.spec.center_offset
+            if any(shift and hasattr(dataset[name], "bounds")
+                   for shift, name in zip((dy, dx), (lat_name, lon_name))):
+                raise ValueError(f"{path}: center_offset cannot override declared cell bounds")
+            lat = np.asarray(dataset[lat_name][:], dtype=float) + dy
+            lon = normalize_longitude(np.asarray(dataset[lon_name][:], dtype=float) + dx)
             if (lat.ndim != 1 or lon.ndim != 1 or not np.isfinite(lat).all()
                     or not np.isfinite(lon).all() or np.any(np.abs(lat) > 90)):
                 raise ValueError(f"{path}: finite one-dimensional latitude/longitude coordinates required")

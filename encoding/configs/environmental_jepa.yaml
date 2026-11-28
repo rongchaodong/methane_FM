@@ -28,6 +28,7 @@ registry:
       frequency: static
       resolution: [0.5, 0.5]
       coordinates: [lat, lon]
+      center_offset: [0.25, 0.25]
       drivers:
         clelev: {path: Drivers/clelev.nc, normalization: [500, 1000]}
         climatetype: {path: Drivers/climatetype.nc, categories: 4}
@@ -86,8 +87,8 @@ training:
   cpu_threads: 2
   gradient_clip: 1.0
   mixed_precision: bf16
-  log_every_steps: 20
-  output_dir: encoding/model_save/environmental_jepa
+  log_every_steps: 0
+  output_dir: encoding/model_save/environmental_jepa_v3
 global_sampling:
   seed: 42
   start_time: '1979-01-01'
@@ -112,17 +113,15 @@ global_sampling:
       coordinates: [Lat, Lon]
   batch_sizes: {0.0: 64, 0.05: 64, 0.25: 48, 0.5: 32, 1.0: 16}
   coalesce_batches: true
-  downstream_split_dir: moe/runs/splits-v2
+  downstream_split_dir: moe/runs/splits-v3
 global_training:
-  epochs: 20
   num_workers: 8
   prefetch_factor: 2
   pin_memory: true
   persistent_workers: false  # Release the training reader pool before validation.
-  log_every_steps: 50
   validate_every_steps: 0
   checkpoint_every_steps: 500
-  output_dir: encoding/model_save/environmental_jepa_global
+  output_dir: encoding/model_save/environmental_jepa_global_v3
 global_validation:
   seed: 100045
   sampling_history_days: 90

@@ -1,6 +1,8 @@
 """Coordinate queries attend to environmental tokens on their native grids."""
 
 from contextlib import nullcontext
+import hashlib
+import json
 from pathlib import Path
 
 import torch
@@ -12,6 +14,14 @@ from .specs import DriverRegistry
 
 
 ENCODER_FORMAT = 2
+
+
+def weights_fingerprint(state):
+    digest = hashlib.sha256()
+    for name, value in sorted(state.items()):
+        digest.update(json.dumps([name, str(value.dtype), list(value.shape)]).encode())
+        digest.update(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
 
 
 def coordinate_features(metadata, static_mask=None):

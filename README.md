@@ -31,16 +31,17 @@ python process_era5_daily.py            # 单位转换
 ```bash
 conda activate fm
 python -m pip install -r encoding/requirements.txt
-python -m encoding.train_environmental_jepa --config encoding/configs/environmental_jepa.yaml
-python -m encoding.train_environmental_jepa --plan-global
+python -m encoding.train_environmental_jepa --config encoding/configs/environmental_jepa.yaml --epochs 4
+python -m encoding.train_environmental_jepa --plan-global --plan-epochs 4
+python -m encoding.train_environmental_jepa --global --epochs 4
 ```
 
-第一条训练命令使用配置中的示例地点。`--plan-global` 固定 64,662 条全球验证 Query 并报告工作量。全球训练使用显式 `--global`，每个完整 epoch 均执行正式验证并据此保存 `best.pt`。RTX 5000 Ada 的起步配置为训练批大小 64 / 64 / 48 / 32 / 16、验证批大小 128 / 128 / 96 / 64 / 32，各使用 8 个 reader worker。 [验证和真实性能基准](encoding/README.md)
+第一条训练命令使用配置中的示例地点。`--plan-global` 固定 v3 的 64,469 条全球验证 Query 并报告工作量。全球训练默认写入 `encoding/model_save/environmental_jepa_global_v3/`。每轮保存 `epoch_NNN.pt`，按完整验证保存 `best.pt` 和 `encoder_best.pt`，同步保存 `last.pt` 和 `encoder_last.pt`。终端提供训练摘要，详细指标写入 `metrics.jsonl`。 [训练控制、地理配准和真实性能](encoding/README.md)
 
 ## 甲烷响应专家（Continual MoE）
 
 [moe/](moe/README.md) 用冻结的 Environmental JEPA 和共享专家库估计带符号的 Emission 与 Uptake。输入维度随 Encoder 导出权重确定。两个任务使用独立的 Dense Router 和 Training 归一化，默认在归一化空间计算 MSE。模拟预训练沿用从 1979 年起的全量 TEM / MeMo 标签与固定时间划分。观测用单一微调阶段和站内时间划分，Replay 与蒸馏可分别开启。
 
-运行 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data` 核验模拟清单，初始观测将 `--stage` 改为 `finetune`。分块 Embedding Cache、按 optimizer steps 保存与验证、物理单位指标及 checkpoint 恢复见 [MoE 说明](moe/README.md)。
+运行 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data` 核验 v3 模拟清单，初始观测将 `--stage` 改为 `finetune`。微调用 `--checkpoint` 继承 MoE 权重和 Training 归一化，或用 `--from-scratch` 标记独立的仅观测实验。 [MoE 训练、指标及恢复](moe/README.md)
 
-离线 Cache 按原生网格和连续时间块读取冻结清单，跨多个推理 batch 共享 Daily Spatial Embedding。逐 Query GRU 使用独立的初始状态，最终结果写入原有按年分片的 SQLite。 [Cache 配置与续跑](moe/README.md#embedding-cache)
+离线 Cache v4 按原生网格和连续时间块读取冻结清单，跨多个推理 batch 共享 Daily Spatial Embedding。结果写入按年分片的 SQLite，重跑构建命令可验证并恢复损坏年份。 [Cache 配置与续跑](moe/README.md#embedding-cache)

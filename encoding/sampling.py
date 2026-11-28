@@ -14,11 +14,13 @@ import numpy as np
 
 from .dataset import FUTURE_DAYS
 from .sources import AnnualGlobalDataSource, build_data_sources, driver_inventory
-from .specs import QuerySpec, as_datetime, normalize_longitude
+from .specs import QUERY_VERSION, QuerySpec, as_datetime, normalize_longitude
 
 
-PLAN_VERSION = 2
-VALIDATION_MANIFEST = "validation_queries_v2.json"
+PLAN_VERSION = 3
+VALIDATION_VERSION = 3
+VALIDATION_MANIFEST = "validation_queries_v3.json"
+SHUFFLE_BLOCK_BATCHES = 8
 SUBDIVISIONS = 4
 GRID_WIDTH = 360 * SUBDIVISIONS
 
@@ -161,6 +163,25 @@ def homogeneous_batches(groups, sizes, *, coalesce):
     yield from (items for items in pending.values() if items)
 
 
+def publish_manifest(path, payload):
+    path = Path(path)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    pass
+            finally:
+                temporary.unlink(missing_ok=True)
+    return path.read_text(encoding="utf-8")
+
+
 def _aligned_points(validity, axes, subcells):
     lat, lon = axes
     yy, xx = np.meshgrid(lat, normalize_longitude(lon), indexing="ij")
@@ -260,6 +281,7 @@ class GlobalQueryPlan:
         geography = ("land_source", "land_driver", "soil_source", "validity_dates", "aligned_grids")
         self.validation_provenance = {
             "dataset": registry.to_dict(), "inputs": inventory, "target_source": target_source,
+            "query_version": QUERY_VERSION,
             "land_selection": {key: options.get(key) for key in geography},
             "daily_start": sampling.get("daily_start"), "spatial_selection": sampling.get("spatial_selection", "intersects"),
             "bounds": {role: [datetime.fromordinal(day).date().isoformat() for day in limits]
@@ -275,7 +297,7 @@ class GlobalQueryPlan:
             digest.update(array.tobytes())
         self.validation_provenance["native_coverage_sha256"] = digest.hexdigest()
         training = {key: value for key, value in options.items() if key not in {"validation_groups", "downstream_split_dir"}}
-        provenance = [PLAN_VERSION, self.validation_provenance["native_coverage_sha256"], registry.to_dict(), inventory,
+        provenance = [PLAN_VERSION, QUERY_VERSION, self.validation_provenance["native_coverage_sha256"], registry.to_dict(), inventory,
                       sampling, training]
         self.fingerprint = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()
 
@@ -349,10 +371,15 @@ class GlobalQueryPlan:
             groups.append(queries)
         return groups, selected, kinds
 
-    def epoch(self, epoch, role="train"):
+    def epoch(self, epoch, role="train", *, shuffle=True):
         groups, selected, kinds = self._groups(epoch, role)
-        batches = homogeneous_batches(groups, self.sizes, coalesce=self.options.get("coalesce_batches", False))
-        return list(batches), selected, dict(Counter(kinds.tolist()))
+        batches = list(homogeneous_batches(groups, self.sizes, coalesce=self.options.get("coalesce_batches", False)))
+        if shuffle and role == "train":
+            # Shuffle after coalescing to preserve every batch and several adjacent reads.
+            starts = list(range(0, len(batches), SHUFFLE_BLOCK_BATCHES))
+            np.random.default_rng([self.seed, epoch, PLAN_VERSION]).shuffle(starts)
+            batches = [batch for start in starts for batch in batches[start:start + SHUFFLE_BLOCK_BATCHES]]
+        return batches, selected, dict(Counter(kinds.tolist()))
 
     def freeze_validation(self, destination, *, batch_sizes=None, scope=None):
         groups, selected, kinds = self._groups(0, "validation")
@@ -400,31 +427,16 @@ class GlobalQueryPlan:
             "dynamic_partition_overlap_days": 0, **{key: dict(value) for key, value in coverage.items()},
         }
         payload = json.dumps({
-            "version": PLAN_VERSION, "provenance": self.validation_provenance, "coverage": self.validation_summary,
+            "version": VALIDATION_VERSION, "provenance": self.validation_provenance, "coverage": self.validation_summary,
             "fields": ["lat", "lon", "delta_lat", "delta_lon", "start_time", "end_time", "available_history_days",
                        "subcell_id", "alignment"],
             "groups": rows,
         },
                              sort_keys=True, separators=(",", ":")) + "\n"
-        destination = Path(destination)
-        if not destination.is_file():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent, delete=False) as file:
-                temporary = Path(file.name)
-                try:
-                    file.write(payload)
-                    file.flush()
-                    os.fsync(file.fileno())
-                    try:
-                        os.link(temporary, destination)
-                    except FileExistsError:
-                        pass
-                finally:
-                    temporary.unlink(missing_ok=True)
-        stored = destination.read_text(encoding="utf-8")
+        stored = publish_manifest(destination, payload)
         if stored != payload:
-            if json.loads(stored).get("version") != PLAN_VERSION:
-                raise ValueError(f"Legacy global validation manifest at {destination}; use a v{PLAN_VERSION} manifest")
+            if json.loads(stored).get("version") != VALIDATION_VERSION:
+                raise ValueError(f"Legacy global validation manifest at {destination}; use a v{VALIDATION_VERSION} manifest")
             raise ValueError(f"Validation manifest differs at {destination}; select a new run directory")
         scope = scope or self.validation.get("scope", "full")
         limit = max(self.reference_histories) if scope == "common" else self.history

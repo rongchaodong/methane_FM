@@ -35,7 +35,7 @@ ADAPTERS = {
         source="TEM", target_type="uptake", period="month",
         path="TEM_ch4_wetland_soilsink_1950_2020_mgm2day.nc4", variable="ch4_oxidation",
         axes=("month", "year", "longitude", "latitude"), spatial_support=(0.5, 0.5),
-        input_unit=FLUX_UNIT,
+        input_unit=FLUX_UNIT, sign=1,
     ),
     "memo_uptake": dict(
         source="MeMo", target_type="uptake", period="month",
@@ -62,7 +62,7 @@ ADAPTERS = {
 }
 GRID_PRODUCTS = ("tem_emission", "tem_uptake", "memo_uptake")
 SPLITS = ("train", "validation", "testing")
-DATA_QUERY_VERSION = "moe-native-grid-centers-v2"
+DATA_QUERY_VERSION = "moe-native-grid-centers-v3"
 GATHER_MODES = {"history", "query_window", "history_and_query_window"}
 
 
@@ -198,12 +198,14 @@ class GridProduct:
                    for step, width in zip(steps, spacing)):
                 raise ValueError(f"{product}: expected regular native latitude and longitude axes.")
             self.support = spacing
-            # The emission file encodes south edges. The oxidation file encodes north edges.
-            lat_direction = 1 if product == "tem_emission" else -1
-            self.lat = self.raw_lat + lat_direction * spacing[0] / 2
+            # Both products register their valid rows at the southwest cell edge.
+            self.lat = self.raw_lat + spacing[0] / 2
             self.lon = normalize_longitude(self.raw_lon + spacing[1] / 2)
-            if np.any(np.abs(self.lat) + spacing[0] / 2 > 90 + 1e-8):
+            outside = np.abs(self.lat) + spacing[0] / 2 > 90 + 1e-8
+            # The monthly array includes a padding row at raw latitude 90.
+            if np.any(outside & ~((product == "tem_uptake") & (self.raw_lat == 90))):
                 raise ValueError(f"{product}: native grid edges extend beyond the poles.")
+        self.physical_lat = (self.lat >= -90) & (self.lat <= 90)
         start, end = date_range
         if product == "tem_emission":
             for year, year_path in self.files.items():
@@ -231,26 +233,6 @@ class GridProduct:
             self.time_lookup[year][native] = index
         self.period_years = np.array([date.year for date, _, _ in self.dates], dtype=np.int32)
 
-    def uptake_sign_counts(self):
-        """Count the native signs over the selected dates in bounded monthly slabs."""
-        from netCDF4 import Dataset as NetCDF
-
-        counts = Counter()
-        with NetCDF(self.files[None]) as file:
-            variable = file[self.options["variable"]]
-            for tile in self.tiles(16 * 1024 * 1024):
-                if not (self.tile_layout(tile)[0] >= 0).any():
-                    continue
-                slab = self.read_tile(variable, tile)
-                valid = np.isfinite(slab)
-                for missing in self.options.get("missing_values", ()):
-                    valid &= slab != missing
-                counts["negative"] += int(np.count_nonzero(valid & (slab < 0)))
-                counts["positive"] += int(np.count_nonzero(valid & (slab > 0)))
-                counts["zero"] += int(np.count_nonzero(valid & (slab == 0)))
-                counts["missing"] += slab.size - int(np.count_nonzero(valid))
-        return counts
-
     def sample(self, time_index, grid_index, variable):
         _, _, time_indices = self.dates[time_index]
         yi, xi = divmod(grid_index, len(self.lon))
@@ -265,6 +247,11 @@ class GridProduct:
         return self.sample_value(time_index, grid_index, raw)
 
     def sample_value(self, time_index, grid_index, raw):
+        row = grid_index // len(self.lon)
+        if not self.physical_lat[row]:
+            if _raw_sign(raw, self.options) != "missing":
+                raise ValueError("TEM monthly polar padding contains a valid label")
+            return {"quality_mask": False, "raw_sign": "missing", "filter_reason": "missing_label"}
         query = self.query(time_index, grid_index)
         return _sample(query, raw, f"grid:{query.lat:g}:{query.lon:g}", self.product, self.options)
 
@@ -739,8 +726,8 @@ def product_inputs(config, names):
             if options["input_unit"] != FLUX_UNIT or options.get("sign", 1) != 1:
                 raise ValueError("TEM daily emission requires its native mgCH4/m2/day and sign.")
             options["nonnegative_emission"] = True
-        if product == "tem_uptake" and options["input_unit"] != FLUX_UNIT:
-            raise ValueError("TEM monthly uptake requires its native mgCH4/m2/day.")
+        if product == "tem_uptake" and (options["input_unit"] != FLUX_UNIT or options["sign"] != 1):
+            raise ValueError("TEM monthly soil-sink flux uses its native signed mgCH4/m2/day (sign=1).")
         if product == "memo_uptake" and (options["input_unit"] != "mg_ch4_m2_month" or options["sign"] != -1):
             raise ValueError("MeMo requires monthly CH4 totals with positive uptake amounts.")
         if product in GRID_PRODUCTS:

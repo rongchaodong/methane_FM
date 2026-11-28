@@ -1,44 +1,46 @@
 import hashlib
-import inspect
+from inspect import getsource
 import json
 from pathlib import Path
+from platform import python_version
 
+import netCDF4
+import numpy as np
+import rasterio
 import torch
 from torch import nn
 
 from encoding import DriverRegistry, MultiResolutionGatherer, build_data_sources, build_encoder
-from encoding.dataset import EnvironmentalCollator
-from encoding.model import ENCODER_FORMAT, SpatioTemporalEnvironmentalEncoder
+from encoding.model import ENCODER_FORMAT, SpatioTemporalEnvironmentalEncoder, weights_fingerprint
 from encoding.sources import driver_inventory
-from encoding.specs import DEFAULT_MAX_TOKENS
-from encoding.training import load_config
+from encoding.specs import DEFAULT_MAX_TOKENS, QUERY_VERSION
+from encoding.training import load_config, source_cache_options, to_device
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXPORT_VERSION = "environmental-jepa-online-v2"
-QUERY_VERSION = "encoding-query-spec-v2"
+EXPORT_VERSION = "environmental-jepa-online-v3"
 ONLINE_PREFIX = "online_encoder."
 EMBEDDING_VERSION_KEYS = ("weights_sha256", "query_version", "preprocessing_version", "sampling", "drivers", "model_config")
 ENCODER_OPTIONS = {"checkpoint", "expected_best_epoch", "best_metric", "checkpoint_dir", "latent_dim",
                    "jepa_config", "spatial_selection", "max_tokens"}
 
 
-def weights_fingerprint(state):
-    digest = hashlib.sha256()
-    for name, value in sorted(state.items()):
-        digest.update(json.dumps([name, str(value.dtype), list(value.shape)]).encode())
-        digest.update(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
-    return digest.hexdigest()
+def runtime_versions():
+    return {"python": python_version(), "torch": str(torch.__version__), "numpy": np.__version__,
+            "netcdf4": netCDF4.__version__, "netcdf_c": netCDF4.__netcdf4libversion__,
+            "hdf5": netCDF4.__hdf5libversion__, "rasterio": rasterio.__version__,
+            "gdal": rasterio.__gdal_version__, "proj": rasterio.__proj_version__}
 
 
 def preprocessing_fingerprint(registry, model_config):
-    from .data import MoECollator
-
-    digest = hashlib.sha256(json.dumps([registry, model_config]).encode())
-    for name in ("specs.py", "sources.py", "projected.py", "gather.py", "model.py", "dataset.py"):
-        digest.update((REPO_ROOT / "encoding" / name).read_bytes())
-    for function in (EnvironmentalCollator, MoECollator.gather_context):
-        digest.update(inspect.getsource(function).encode())
+    digest = hashlib.sha256(json.dumps([registry, model_config, runtime_versions()], sort_keys=True).encode())
+    modules = ("encoding/specs.py", "encoding/sources.py", "encoding/projected.py", "encoding/gather.py",
+               "encoding/model.py", "encoding/dataset.py", "moe/data.py", "moe/encoder.py", "moe/cache.py")
+    for module in modules:
+        digest.update(module.encode())
+        digest.update((REPO_ROOT / module).read_bytes())
+    for function in (source_cache_options, to_device):
+        digest.update(getsource(function).encode())
     return digest.hexdigest()
 
 
@@ -60,13 +62,18 @@ def _resolve_checkpoint(config):
         raise ValueError("Auto JEPA checkpoint selection requires expected_best_epoch")
     root = Path(config.get("checkpoint_dir", REPO_ROOT / "encoding/model_save"))
     matches = []
+    for export in sorted(root.glob("*/encoder_best.pt")):
+        state = torch.load(export, map_location="cpu", weights_only=True)
+        selection = state.get("provenance", {}).get("selection")
+        if selection and selection["epoch"] == expected and selection["metric"] == metric:
+            matches.append(export)
     for export in sorted(root.glob("*/encoder.pt")):
         training = export.with_name("last.pt")
         if not training.is_file():
             continue
         state = torch.load(training, map_location="cpu", weights_only=True)
         best = _validation_record(state, metric)
-        if best and state.get("epoch") == best["epoch"] == expected:
+        if best and state.get("pass_state") is None and state.get("epoch") == best["epoch"] == expected:
             matches.append(export)
     if len(matches) != 1:
         raise ValueError(f"Expected exactly one exported JEPA checkpoint from best epoch {expected} "
@@ -77,6 +84,19 @@ def _resolve_checkpoint(config):
 def _online_weights(training):
     return {key.removeprefix(ONLINE_PREFIX): value for key, value in training["model"].items()
             if key.startswith(ONLINE_PREFIX)}
+
+
+def _training_identity(training, metric):
+    completed = training["epoch"]
+    active = training.get("pass_state")
+    step = training.get("optimizer_step")
+    if step is None and "step_base" in training:
+        step = training["step_base"] + (active or {}).get("optimizer_steps", 0)
+    elif step is None and any("optimizer_steps" in row["train"] for row in training.get("history", []) if "train" in row):
+        step = sum(row.get("train", {}).get("optimizer_steps", 0) for row in training["history"])
+    best = _validation_record(training, metric)
+    value = best["validation"][metric] if best and best["epoch"] == completed and active is None else None
+    return completed + int(active is not None), completed, step, value
 
 
 class EnvironmentalEmbedding(nn.Module):
@@ -113,19 +133,30 @@ def load_environmental_encoder(config, expected_provenance=None):
         raise ValueError(f"Unsupported encoder options: {sorted(unknown)}")
     path, expected, metric = _resolve_checkpoint(config)
     item = torch.load(path, map_location="cpu", weights_only=True)
+    export_identity = None
     if "state_dict" in item and "registry" in item:
         if item.get("format_version", 1) not in (1, ENCODER_FORMAT):
             raise ValueError("Unsupported environmental encoder export version")
         registry, model_config, weights = item["registry"], item["model_config"], item["state_dict"]
-        companion = path.with_name("last.pt")
+        export_identity = item.get("provenance")
+        checkpoint_name = "last.pt"
+        if export_identity is not None:
+            checkpoint_name = export_identity["checkpoint"]
+            if checkpoint_name not in {"best.pt", "last.pt"} or export_identity["weight_type"] != "online":
+                raise ValueError(f"Invalid exported Encoder provenance: {path}")
+            if export_identity["weights_sha256"] != weights_fingerprint(weights):
+                raise ValueError(f"Exported Encoder weights hash mismatch: {path}")
+        companion = path.with_name(checkpoint_name)
         training = torch.load(companion, map_location="cpu", weights_only=True) if companion.is_file() else None
         if training is not None:
+            if export_identity is not None and export_identity["checkpoint_sha256"] != hashlib.sha256(companion.read_bytes()).hexdigest():
+                raise ValueError(f"Exported Encoder checkpoint hash mismatch: {companion}")
             online = _online_weights(training)
             if weights.keys() != online.keys() or any(not torch.equal(weights[key], online[key]) for key in weights):
                 raise ValueError(f"Export does not match the online context encoder in {companion}")
             training_registry = DriverRegistry.from_dict(training["config"]["registry"]).to_dict()
             if registry != training_registry or any(model_config.get(key, "cross_attention") != value
-                                                   for key, value in training["config"]["model"].items()):
+                                                   for key, value in training["config"].get("model", {}).items()):
                 raise ValueError(f"Export configuration does not match {companion}")
             if item.get("sampling") is not None and item["sampling"] != training["config"].get("sampling", {}):
                 raise ValueError(f"Export sampling configuration does not match {companion}")
@@ -137,9 +168,21 @@ def load_environmental_encoder(config, expected_provenance=None):
             raise ValueError(f"No online context encoder in JEPA training checkpoint {path}")
     else:
         raise ValueError(f"Unsupported JEPA checkpoint format: {path}")
-    best = _validation_record(training, metric) if training is not None else None
-    epoch = training.get("epoch") if training is not None else None
-    if expected is not None and (best is None or epoch != expected or best["epoch"] != expected):
+    epoch, completed, step, best_value = (None, None, None, None) if training is None else _training_identity(training, metric)
+    if export_identity is not None:
+        recorded = tuple(export_identity[key] for key in ("epoch", "completed_epochs", "optimizer_step"))
+        if training is not None and recorded != (epoch, completed, step):
+            raise ValueError(f"Exported Encoder progress does not match {companion}")
+        epoch, completed, step = recorded
+        selection_record = export_identity.get("selection")
+        if selection_record is not None:
+            if any(export_identity[key] != selection_record[key] for key in ("epoch", "optimizer_step", "weights_sha256")):
+                raise ValueError(f"Best Encoder selection does not match the exported weights: {path}")
+            if training is not None and training.get("selected_best") != selection_record:
+                raise ValueError(f"Best Encoder selection does not match {companion}")
+            if selection_record["metric"] == metric:
+                best_value = selection_record["value"]
+    if expected is not None and (best_value is None or epoch != expected):
         raise ValueError(f"Cannot verify {path} as best epoch {expected} by validation {metric}")
     sampling = training["config"].get("sampling", {}) if training is not None else item.get("sampling")
     if sampling is None:
@@ -157,13 +200,18 @@ def load_environmental_encoder(config, expected_provenance=None):
     sampling = {**sampling, "spatial_selection": selection, budget_key: config.get("max_tokens", budget)}
     model_config = {**model_config, "architecture": "spatio_temporal_gru" if recurrent else "cross_attention",
                     "latent_dim": encoder.latent_dim}
+    manifests = (export_identity.get("manifests") if export_identity else
+                 training.get("effective_config", {}).get("manifests") if training else None)
     provenance = dict(checkpoint=str(path.resolve()), checkpoint_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                       weights_sha256=weights_fingerprint(weights),
-                      role="online_context", version=EXPORT_VERSION, epoch=epoch,
-                      best_metric=metric, best_metric_value=best["validation"][metric] if best else None,
+                      role="online_context", weight_type="online", version=EXPORT_VERSION, epoch=epoch,
+                      completed_epochs=completed, optimizer_step=step,
+                      best_metric=metric, best_metric_value=best_value,
                       model_config=model_config, registry=registry, sampling=sampling,
+                      training_manifests=manifests,
                       query_version=QUERY_VERSION, preprocessing_version=preprocessing_fingerprint(registry, model_config),
-                      drivers=driver_inventory(DriverRegistry.from_dict(registry)))
+                      drivers=driver_inventory(DriverRegistry.from_dict(registry), sample_large=True),
+                      software=runtime_versions())
     if expected_provenance:
         for key in EMBEDDING_VERSION_KEYS:
             if provenance[key] != expected_provenance.get(key):

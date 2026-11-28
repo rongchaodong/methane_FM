@@ -260,7 +260,9 @@ def _simulation_queries(product, minimum, *, center=(40.5, -93.5), years=None):
 
 
 def _observation_queries(product, minimum, *, daily_sites=4):
-    data = json.loads(Path("moe/runs/splits-v2/initial_observation.json").read_text())
+    from moe.splits import DEFAULT_SPLIT_DIR
+
+    data = json.loads((Path(DEFAULT_SPLIT_DIR) / "initial_observation.json").read_text())
     source = data["products"][product]["splits"]
     sites, seen = defaultdict(list), set()
     for partition in source.values():
@@ -351,7 +353,7 @@ def _cache_scan(frozen, device, rows, size, block, workers, directory, precision
                         part = rows[first:first + block]
                         keys = cache.keys(part)
                         found = measure.time("lookup", cache.lookup, keys)
-                        yield len(part), {key: row for key, row in zip(keys, part) if key not in found and key not in written}
+                        yield len(part), [], {key: row for key, row in zip(keys, part) if key not in found and key not in written}
 
                 loader = cache_block_loader(prepare, requests(), options, device)
                 before = perf_counter()

@@ -19,6 +19,7 @@ from .data import GridProduct, _date_range
 
 
 FIT_SPLITS = ("train", "validation")
+_BIT_COUNTS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(axis=1)
 
 
 def block_ids(lat, lon, width):
@@ -28,11 +29,8 @@ def block_ids(lat, lon, width):
     return row * nx + col
 
 
-def open_grid(product, inputs, input_stats=None):
-    options = dict(inputs["options"])
-    if product == "tem_uptake" and input_stats is not None:
-        options["sign"] = input_stats["applied_sign"]
-    return GridProduct(product, Path(inputs["path"]), options, _date_range(inputs["date_range"]))
+def open_grid(product, inputs):
+    return GridProduct(product, Path(inputs["path"]), dict(inputs["options"]), _date_range(inputs["date_range"]))
 
 
 def year_partition(grid):
@@ -47,16 +45,12 @@ def grid_input_stats(grid):
            "native_periods_in_range": len(grid.dates), "native_grid_cells": len(grid.lat) * len(grid.lon),
            "grid_geometry": {"raw_lat_edges": [float(grid.raw_lat[0]), float(grid.raw_lat[-1])],
                              "raw_lon_edges": [float(grid.raw_lon[0]), float(grid.raw_lon[-1])],
-                             "lat_centers": [float(grid.lat[0]), float(grid.lat[-1])],
+                             "lat_centers": grid.lat[grid.physical_lat][[0, -1]].tolist(),
+                             "native_polar_padding_rows": np.flatnonzero(~grid.physical_lat).tolist(),
                              "lon_centers": [float(grid.lon[0]), float(grid.lon[-1])],
                              "spatial_support": list(grid.support)}}
     if grid.product == "tem_uptake":
-        signs = grid.uptake_sign_counts()
-        sign = 1 if signs["negative"] > signs["positive"] else -1
-        if grid.options.get("sign", sign) != sign:
-            raise ValueError("TEM uptake sign override disagrees with the native oxidation field.")
-        grid.options["sign"] = sign
-        raw.update(native_signs=dict(signs), applied_sign=sign)
+        raw.update(applied_sign=1, sign_rule="native_signed_soil_sink_flux")
     return raw
 
 
@@ -114,6 +108,7 @@ def _bitmap_file(grid, settings, directory, block_partition, years, stats):
     directory.mkdir(parents=True, exist_ok=True)
     width = settings["block_degrees"]
     all_blocks = block_ids(grid.lat[:, None], grid.lon[None, :], width).ravel()
+    polar_padding = np.repeat(~grid.physical_lat, len(grid.lon))
     val_blocks = block_partition.get("validation", [])
     spatial = settings["simulation_split_mode"] == "spatial"
     year_stats, roles = defaultdict(Counter), {split: Counter() for split in FIT_SPLITS}
@@ -135,6 +130,8 @@ def _bitmap_file(grid, settings, directory, block_partition, years, stats):
                             continue
                         labels = grid.read_tile(variable, tile)
                         signs, valid = _raw_masks(grid, labels)
+                        if not signs["missing"][:, polar_padding[first_cell:first_cell + n_cells]].all():
+                            raise ValueError("TEM monthly polar padding contains a valid label")
                         period_years = grid.period_years[periods]
                         tile_blocks = all_blocks[first_cell:first_cell + n_cells]
                         if spatial:
@@ -187,6 +184,8 @@ def _bitmap_file(grid, settings, directory, block_partition, years, stats):
     stats["bitmap_bytes"] = size
     stats["raw_signs"] = {sign: sum(year[sign] for year in year_stats.values())
                           for sign in ("positive", "negative", "zero", "missing")}
+    if grid.product == "tem_uptake":
+        stats["training_native_signs"] = {key: roles["train"][key] for key in stats["raw_signs"]}
     stats["filtered"] = stats["raw_calendar_labels"] - stats["valid_labels"]
     return {
         "source": grid.options["source"], "task": grid.options["target_type"], "input_stats": stats,
@@ -226,13 +225,23 @@ def prepare_full_simulation(settings, directory, block_partition):
     return products
 
 
-def verify_bitmap(path, metadata):
+def verify_bitmap(path, metadata, shards=None):
     if path.stat().st_size != metadata["bytes"]:
         raise ValueError(f"Simulation bitmap size changed: {path}")
     digest = sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
-            digest.update(block)
+        if shards is None:
+            for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+                digest.update(block)
+        else:
+            spans = sorted((item["offset"], item["labels"]) for item in shards)
+            for (offset, count), (end, _) in zip(spans, [*spans[1:], (metadata["bytes"], 0)]):
+                if offset != stream.tell() or end <= offset:
+                    raise ValueError(f"Invalid simulation bitmap shard offsets: {path}")
+                block = stream.read(end - offset)
+                if _BIT_COUNTS[np.frombuffer(block, dtype=np.uint8)].sum() != count:
+                    raise ValueError(f"Simulation bitmap member count changed: {path} at byte {offset}")
+                digest.update(block)
     if digest.hexdigest() != metadata["sha256"]:
         raise ValueError(f"Simulation bitmap content changed: {path}")
 

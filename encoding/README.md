@@ -30,17 +30,23 @@ Context 使用 90 天历史加 1 天或 30 天当前 Query。设 Context 结束�
 
 ```bash
 conda activate fm
-python -m encoding.train_environmental_jepa --config encoding/configs/environmental_jepa.yaml
-python -m encoding.train_environmental_jepa --resume encoding/model_save/environmental_jepa/last.pt
+python -m encoding.train_environmental_jepa --config encoding/configs/environmental_jepa.yaml --epochs 4
+python -m encoding.train_environmental_jepa --resume encoding/model_save/environmental_jepa_v3/last.pt --epochs 6
 ```
 
-`last.pt` 保存 Online、EMA、Predictor、optimizer、scaler、批次游标和 PyTorch RNG。使用 `--max-steps` 限制累计成功更新数。日志记录各预测窗口损失、实际 token、Daily Spatial Encoding 和 GRU 数量。可按 optimizer steps 配置日志、验证和保存。导出的 `encoder.pt` 记录模型架构、维度、驱动表和采样设置。
+`--epochs` 指总轮数，包含恢复前完成的轮数。配置默认使用 `training.epochs`。旧配置同时给出不同的 `training.epochs` 与 `global_training.epochs` 时，须显式传 `--epochs` 或统一 YAML。`--max-steps` 可为短跑设置累计成功更新上限。新训练须使用独立输出目录，同目录恢复使用 `last.pt`。
+
+`epoch_001.pt` 等快照保存 Online、EMA、Predictor、optimizer、scaler、Python / NumPy / PyTorch RNG、有效配置、游标和累计指标。`last.pt` 在中途保存和轮末更新，`best.pt` 对应完整验证最低的快照。各自的 Online 导出为 `encoder_last.pt` 和 `encoder_best.pt`，记录实际 epoch、已完成轮数、optimizer step、权重和源文件 SHA-256。无验证的试验只有 last 导出。v3 可恢复当前清单和批次计划，旧 run 的权重仍可作历史对照。
+
+CPU 位级恢复短测使用 `training.cpu_threads: 1` 与 `training.deterministic: true`。真实全球第 2 步中断后恢复到第 3 步，模型、optimizer、RNG 与批序逐位匹配。两线程默认执行的两次连续运行本身也有约 `4.2e-7` 的参数差异，短测的位级结果限于上述执行设置。
+
+终端显示启动信息、交互式进度和逐轮摘要。重定向或 `nohup` 下只写摘要和即时异常。`metrics.jsonl` 保留分层和详细指标。`log_every_steps` 默认 0，打开后步级记录继续写入文件。`checkpoint_every_steps` 单独控制中途保存。
 
 ```python
 import torch
 from encoding import EnvironmentalCollator, MultiResolutionGatherer, QuerySpec, build_data_sources, load_encoder
 
-path = "encoding/model_save/environmental_jepa/encoder.pt"
+path = "encoding/model_save/environmental_jepa_v3/encoder_best.pt"
 encoder = load_encoder(path)
 sampling = torch.load(path, weights_only=True)["sampling"]
 registry = encoder.registry
@@ -60,23 +66,46 @@ finally:
 
 [全球采样](sampling.py) 用 1° 粗格及其 16 个 0.25° 子格组织采样。默认以 `clelev.nc` 的有效陆地覆盖、6 个 SoilGrids 原生文件 mask 的交集及 5 个 ERA5 驱动在四个训练期参考日的有效性筛选。对子格内部检查多个探测点，抽样点再次通过相同的原生 mask 检查。沿海窄有效区域可回退到有效探测位置，计划记录其频次。4 个采样轮次覆盖所有具有 16 个有效子格的粗格；部分有效粗格在一轮打乱顺序的末次只取剩余子格。
 
-默认约 15% 中心从本地真实 TEM、MeMo、ERA5 网格中心中选择。空间支持独立分配为 Point、0.05°、0.25°、0.5°、1°。Batch 按空间支持、Context 长度、邻近区域和时间块组织。各组从分层打乱的年月池取日期，支持每个中心从同一块抽取相邻的合法窗口。每个独立窗口均重置 GRU。静态、年度、原生索引和连续日数据以有限的 CPU 缓存复用。相同权重分支在当前 batch 复用相同中心的 Daily Spatial Embedding。训练每次更新重新计算它们。
+默认约 15% 中心从本地真实 TEM、MeMo、ERA5 网格中心中选择。空间支持独立分配为 Point、0.05°、0.25°、0.5°、1°。Batch 按空间支持、Context 长度、邻近区域和时间块组织。成批后按每 8 批一组打乱训练顺序，保留组内顺序和原有批次。各组从分层打乱的年月池取日期。每个独立窗口均重置 GRU。静态、年度、原生索引和连续日数据以有限的 CPU 缓存复用。相同权重分支在当前 batch 复用相同中心的 Daily Spatial Embedding。训练每次更新重新计算它们。
 
 默认 Training 的动态环境覆盖 `[1980-01-01, 2021-01-01)`，Validation 为 `[2021-01-01, 2026-01-01)`。History、Context、Target 整体都绑定各自的动态时间分区。验证可共享训练地理区域和静态变量。计划统计下游 observation Testing 的 ERA5 格点日期交集及 simulation Validation 年份覆盖。下游使用真实无标签环境预训练覆盖，属于回顾估计。
 
-正式 `validation_queries_v2.json` 固定 **64,662 条 Query**，覆盖全部 **16,782 个有效粗格**及其 64,662 个有效子格。1,142 个粗格的有效子格少于配额 4，清单保留实际可用位置。采样 provenance 记录输入指纹、时区边界、种子、空间支持、对齐方式和两项 Target。验证的独立种子与抽样历史固定在 `global_validation`。调整训练种子、模型结构、模型维度、batch 或 worker 可复用这些 Query identities。617 条旧清单使用旧文件名，指定为正式清单会触发版本校验。
+正式 `validation_queries_v3.json` 固定 **64,469 条 Query**，覆盖全部 **16,312 个有效粗格**。采样 provenance 记录输入指纹、时间边界、种子、空间支持、对齐方式和两项 Target。验证的种子与抽样历史固定在 `global_validation`。`training_plan_v3.json` 冻结训练计划，每轮在 `metrics.jsonl` 记录计划成员数、批次数和批序 SHA-256。打乱批次前后使用同一 v3 验证清单。几何 v2 的 64,662 条清单随历史权重保留。
 
-默认 `scope: full` 使用全部固定 Query。根据连续时间轴，30、90、180、365 天历史分别支持 64,662、64,662、61,269、54,082 条。比较不同历史的消融实验时统一使用 `scope: common`，由同一份清单明确选择 54,082 条共同 Query。正式评估另报告实际有效与缺失样本数。清单列出的历史长度是时间轴上的连续可用性，各网格变量缺失仍按原规则处理。
+默认 `scope: full` 使用全部固定 Query。`scope: common` 从同一份清单选择 30、90、180、365 天历史均可访问的 54,199 条 Query。清单的历史长度按连续日期计算，各网格变量缺失仍由读取时的 mask 表示。
 
-正式验证每个完整 epoch 执行一次。两个 Target 的 MSE 先在样本层面计算，再按有效样本总数汇总。总 Loss 用覆盖整个验证集合的 latent 方差计算原有方差惩罚。日志提供 Context 长度、空间支持、两者组合、年份、季节和地理区域分项及各自样本数，另提供组合等权平均和固定真实天气诊断。全球 `best.pt` 按完整验证 Loss 选择。`validate_every_steps` 与 `probe_queries` 启用固定身份的步间 `validation_probe`。验证用自己的 inference batch size、worker 与预取配置。
+正式验证每轮执行一次，实际样本数与固定清单不符会中止该轮选型，训练游标留在可重试验证的位置。`prediction_mse` 是按样本及配置 Target 权重合并的 MSE。Training `loss` 使用按样本加权的 batch 方差惩罚，Validation `loss` 使用整个验证集合的总体方差惩罚。两种 penalty 都单独记录，训练总体方差汇集本轮各更新时刻产生的表示。Context、EMA Target 和 Predictor 的指标包括逐元素 RMS、逐向量 L2 范数的均值、总体协方差谱、有效秩和前五个方向的方差占比。验证日志还记录空间、年份、季节和区域的分项。全球 `best.pt` 仍按完整验证 Loss 选择。`validate_every_steps` 与 `probe_queries` 可启用步间验证探针。
 
 ```bash
 python -m encoding.train_environmental_jepa --plan-global --plan-epochs 4
-python -m encoding.train_environmental_jepa --global --max-steps 40 --output-dir /tmp/methane-jepa-pilot
-python -m encoding.train_environmental_jepa --global --resume /tmp/methane-jepa-pilot/last.pt --max-steps 80
+python -m encoding.train_environmental_jepa --global --epochs 4
+python -m encoding.train_environmental_jepa --global --epochs 4 --max-steps 40 --output-dir /tmp/methane-jepa-pilot
+python -m encoding.train_environmental_jepa --global --epochs 4 --resume /tmp/methane-jepa-pilot/last.pt --max-steps 80
 ```
 
-`--plan-global` 只准备固定验证清单并输出计划工作量。获得正式训练批准后，可运行 `python -m encoding.train_environmental_jepa --global`。默认 20 个 epoch 是规划预算。初始试验可将 `global_training.epochs` 设为 4，以完成子格覆盖并估计下一阶段预算。
+`--plan-global` 准备训练和验证清单并输出预算。`--plan-epochs` 仅适用于计划。全球训练默认保存到 `encoding/model_save/environmental_jepa_global_v3`。
+
+## Task 6A 地理配准与批序验收
+
+TEM Daily、TEM Monthly 的有效行以及 `clelev`、`climatetype`、`cltveg`、`vegetation_type_11` 的格心均为原纬度和经度各加 0.25°。在五个年月对比中，旧坐标产生相同的 5,890 格日月掩膜差异。调整 Monthly 的地理纬度 0.5° 后五次均为零。在两个真实月份，同像元日排放非负日均值与 Monthly 文件内排放的 Spearman ρ 分别从 0.614、0.651 提升至 0.702、0.708。配准通过解释轴值完成，原始索引和标签数组保留。
+
+绝对位置使用独立的 GMT 6′ SRTM15+ v2.5.5 地形检验。对每个候选 0.5° 格采样 25 个规则分布的地形高程点。内陆误差在全部候选均高于 100 m 的 44,461 个共同格上计算。12,571 个高起伏内陆格的误差额外扣除局部平滑高程。海岸点为候选地形陆海判断有分歧的 9,296 个格。SoilGrids 用原生 5 km Bd 投影和 nodata，ERA5 用带原生坐标的 2000-01-15 表层土壤水分 `>0.01 m³/m³` 作陆面代理。 [GMT 地形数据](https://www.generic-mapping-tools.org/remote-datasets/earth-relief.html) · [SRTM15+ 原始论文](https://doi.org/10.1029/2019EA000658) · [ERA5 数据说明](https://confluence.ecmwf.int/pages/viewpage.action?pageId=235603127)
+
+| 纬／经偏移（°） | 内陆高起伏 RMSE（m） | 内陆 MAE（m） | 海岸吻合率 | SoilGrids Jaccard | ERA5 代理 Jaccard |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| −0.25／−0.25 | 388.7 | 187.0 | 34.2% | .8240 | .6082 |
+| −0.25／0 | 356.2 | 166.3 | 41.5% | .8346 | .6141 |
+| −0.25／+0.25 | 339.4 | 157.6 | 44.2% | .8376 | .6165 |
+| 0／−0.25 | 328.0 | 152.6 | 52.0% | .8435 | .6249 |
+| 0／0 | 255.9 | 120.6 | 64.1% | .8602 | .6346 |
+| 0／+0.25 | 215.6 | 103.8 | 69.1% | .8688 | .6391 |
+| +0.25／−0.25 | 288.2 | 134.2 | 61.8% | .8532 | .6365 |
+| +0.25／0 | 183.7 | 91.9 | 78.5% | .8760 | .6492 |
+| +0.25／+0.25 | 116.4 | 63.9 | 88.7% | .8900 | .6560 |
+
+安第斯、喜马拉雅和落基山三个区域分别选出相同偏移。反经线两侧的 31 个高起伏内陆控制格上，该偏移的去趋势 MAE 为 32.0 m，次佳为 50.3 m。原始 `clelev[310,0]` 为 41 m，新格心 `(65.25, −179.75)` 的地形均值为 16.8 m，SoilGrids 和 ERA5 均有陆面信号。旧点 `(65.0, −180.0)` 的地形均值为 −6.5 m。静态格心正好覆盖 `[-89.75, 89.75]`，支持边界到达两极。Monthly 纬度标记 90° 的行在 1950–2020 的三个变量中均为空，单个变量检查了 613,440 个槽位。静态南极虽有独立地形参考，高程驱动与 SoilGrids 在当地缺覆盖，现有标签独立性和边界由原始 mask 与实际读取验证。
+
+在 v3 几何下，打乱前后四轮的 254,123 条序列、7,422 批及 235,440 个子格覆盖逐一一致。四轮的纬度与批序 Spearman ρ 由 `0.9900 / 0.9907 / 0.9902 / 0.9901` 降为 `0.0772 / −0.1091 / −0.1251 / 0.1086`。吞吐使用 v3 第一轮原批序的零基索引 256–263、880–887、1504–1511，共 800 条真实序列。CPU FP32 测试使用 2 个 PyTorch 线程及主进程 reader，包含读数据、collate、前向、反向、optimizer 和 EMA。热页时原顺序 19.47 条/秒，打乱后两次分别为 19.53 和 19.25 条/秒。第一次原顺序读取为 14.83 条/秒。数值适用于该主机的短面板。
 
 ## 基准与诊断
 

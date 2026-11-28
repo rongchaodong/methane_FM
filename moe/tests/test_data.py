@@ -74,24 +74,41 @@ def test_tem_uptake_orients_the_field_and_keeps_both_signs(tmp_path):
     axes = {"month": [1, 2, 3], "year": [1978, 2000, 2001], "longitude": np.arange(-180, -178, .5),
             "latitude": [90, 89.5, 89, 88.5]}
     values = np.ones(tuple(map(len, axes.values())))
-    values[0] *= -2
+    values[:2, 1] = -2
     values[1, :, 0] = 0
     values[:, 0] = -100
+    values[..., 0] = np.nan
     _grid_file(path, axes, "ch4_oxidation", values)
     config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
     snapshot = prepare_manifest(config, ["tem_uptake"], "pretrain")
     _, manifest = snapshot
     product = manifest["products"]["tem_uptake"]
-    assert product["input_stats"]["applied_sign"] == -1
+    assert product["input_stats"]["applied_sign"] == 1
+    check = product["input_stats"]["training_native_signs"]
+    assert check["negative"] > check["positive"]
+    assert product["input_stats"]["raw_signs"]["positive"] > product["input_stats"]["raw_signs"]["negative"]
     assert set(product["input_stats"]["by_year"]) == {"2000", "2001"}
+    observed = set()
     for segments, _ in loader_partitions([snapshot]):
         for segment in segments:
             try:
-                assert {segment[index]["target"] for index in range(len(segment))} == {-1, 0, 2}
+                observed.update(segment[index]["target"] for index in range(len(segment)))
                 assert segment[0]["query"].latitude_bounds == (89.5, 90.0)
             finally:
                 segment.close()
     assert set(product["splits"]) == {"train", "validation"}
+    assert observed == {-2, 0, 1}
+    with pytest.raises(ValueError, match="native signed"):
+        data.product_inputs({**config, "adapters": {"tem_uptake": {"sign": -1}}}, ["tem_uptake"])
+
+
+def test_valid_monthly_label_in_polar_padding_raises(tmp_path):
+    path = tmp_path / data.ADAPTERS["tem_uptake"]["path"]
+    _grid_file(path, {"month": [1], "year": [2000], "longitude": [-180], "latitude": [90, 89.5]},
+               "ch4_oxidation", [[[[8., -1.]]]])
+    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
+    with pytest.raises(ValueError, match="polar padding contains a valid label"):
+        prepare_manifest(config, ["tem_uptake"], "pretrain")
 
 
 def _chamber(path, rows):
@@ -273,7 +290,7 @@ def test_full_spatial_partition_uses_corrected_tem_cells(tmp_path):
                 sample = segment[i]
                 query = sample["query"]
                 assert int(block_ids(query.lat, query.lon, 5)) in expected[provenance["split"]]
-                yi = int(np.flatnonzero(axes["latitude"] == query.lat + .25)[0])
+                yi = int(np.flatnonzero(axes["latitude"] == query.lat - .25)[0])
                 xi = int(np.flatnonzero(axes["longitude"] == query.lon - .25)[0])
                 assert sample["target"] == values[0, 0, xi, yi]
             count += len(segment)
@@ -331,6 +348,33 @@ def test_old_manifest_and_old_cache_are_rejected(tmp_path):
         data._collator({"embedding_mode": "cached", "cache_path": cache}, None, metadata)
 
 
+def test_frozen_manifest_detects_hash_role_and_count_changes(tmp_path):
+    import json
+
+    path = tmp_path / data.ADAPTERS["memo_uptake"]["path"]
+    _grid_file(path, {"Time": [110, 122], "Lat": [40.5], "Lon": [-93.5]}, "CH4uptake", [[[28]], [[29]]])
+    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
+    ref, original = prepare_manifest(config, ["MeMo"], "pretrain")
+    manifest = Path(ref["path"])
+    changed = deepcopy(original)
+    changed["products"]["memo_uptake"]["splits"]["train"]["shards"][0]["labels"] += 1
+    manifest.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="content hash mismatch"):
+        _read_snapshot(manifest)
+    from moe.splits import _json_bytes
+    from hashlib import sha256
+
+    changed = deepcopy(original)
+    changed["products"]["memo_uptake"]["splits"]["testing"] = {}
+    changed.pop("content_sha256")
+    changed["content_sha256"] = sha256(_json_bytes(changed)).hexdigest()
+    manifest.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="Invalid split roles"):
+        _read_snapshot(manifest)
+    with pytest.raises(ValueError, match="changed since checkpoint"):
+        _read_snapshot(manifest, ref)
+
+
 def test_label_statistics_use_training_only_and_merge_product_moments():
     def grid(task, count, mean, std):
         return {"task": task, "bitmap": {}, "splits": {
@@ -345,6 +389,66 @@ def test_label_statistics_use_training_only_and_merge_product_moments():
     assert stats["emission"] == {"count": 100, "mean": 20.0, "std": 10.0}
     assert stats["uptake"]["count"] == 3 and stats["uptake"]["mean"] == -4.0
     assert stats["uptake"]["std"] == pytest.approx(np.std([-3.0, -1.0, -8.0]))
+
+
+def test_finetune_records_inherited_model_and_normalization_or_explicit_independent_run(tmp_path, monkeypatch, capsys):
+    from hashlib import sha256
+    import json
+
+    class CachedEncoder(torch.nn.Module):
+        latent_dim = 4
+        recurrent = False
+        provenance = {"weights_sha256": "frozen", "query_version": "test", "preprocessing_version": "test",
+                      "sampling": {}, "drivers": {}, "model_config": {"latent_dim": 4}}
+
+        def accept_cached(self, latent):
+            return latent
+
+    monkeypatch.setattr(training, "load_environmental_encoder", lambda *_args, **_kw: CachedEncoder())
+    simulation = tmp_path / "TEM_EMISSION"
+    simulation.mkdir()
+    for year, offset in ((1999, 1), (2000, 4), (2001, 7)):
+        _grid_file(simulation / f"CH4_emission_intensity_{year}.nc",
+                   {"latitude": [40.5], "longitude": [-93.5], "month": [2], "day": [1, 2]},
+                   "CH4_emission", [[[[offset, offset + 1]]]])
+    _grid_file(tmp_path / data.ADAPTERS["memo_uptake"]["path"],
+               {"Time": [110, 122, 134], "Lat": [40.5], "Lon": [-93.5]}, "CH4uptake", [[[28]], [[56]], [[84]]])
+    flux = tmp_path / "FLUXNET-CH4"
+    flux.mkdir()
+    (flux / "FLUXNET_CH4_2024.csv").write_text("SITE_ID,LOCATION_LAT,LOCATION_LONG,IGBP\nW,41,-90,WET\n")
+    (flux / "FLUXNET_T1_DD.csv").write_text("Site,TIMESTAMP,FCH4_F_ANNOPTLM\n" +
+        "".join(f"W,2020-01-0{i},{i + 10}\n" for i in range(1, 7)))
+    _chamber(tmp_path / "chamber_processed.csv", [("C", 42, 2020, i, -i) for i in range(1, 7)])
+    cache = tmp_path / "cache"
+    settings = {**_grid_config(tmp_path), "observations_dir": tmp_path, "split_manifest_dir": tmp_path / "splits",
+                "embedding_mode": "cached", "cache_path": cache}
+    simulation_products = ["tem_emission", "MeMo"]
+    options = {"data": settings, "training": {"common": {"device": "cpu", "epochs": 1, "batch_size": 2,
+                "cpu_threads": 2, "log_interval_steps": 2, "checkpoint_interval_steps": 1},
+                "pretrain": {"sources": simulation_products}}}
+    with pytest.raises(ValueError, match="Finetune requires --checkpoint"):
+        run_training(options, "finetune")
+    for stage, products in (("pretrain", simulation_products), ("finetune", ["FLUXNET", "Chamber"])):
+        manifest = prepare_manifest(settings, products, stage)
+        entries = []
+        for segments, _ in loader_partitions([manifest]):
+            for segment in segments:
+                entries.extend((segment[i]["query"], torch.ones(4)) for i in range(len(segment)))
+                if hasattr(segment, "close"):
+                    segment.close()
+        data.save_embedding_cache(cache, entries, CachedEncoder.provenance, simulation=stage == "pretrain")
+    parent = run_training(options, "pretrain", output_dir=tmp_path / "pretrain")["best_checkpoint"]
+    inherited = run_training(options, "finetune", checkpoint=parent, output_dir=tmp_path / "inherited")
+    independent = run_training(options, "finetune", from_scratch=True, output_dir=tmp_path / "independent")
+    pre, new, scratch = [load_checkpoint(p)["effective_config"] for p in (parent, inherited["checkpoint"],
+                                                                          independent["checkpoint"])]
+    assert pre["label_normalization"] == new["label_normalization"] != scratch["label_normalization"]
+    assert new["lineage"]["parent"]["sha256"] == sha256(Path(parent).read_bytes()).hexdigest()
+    assert scratch["lineage"]["kind"] == "observation_from_scratch"
+    terminal = capsys.readouterr().out
+    assert '"event"' not in terminal and "\r" not in terminal and "Epoch 1/1" in terminal
+    events = [json.loads(line) for line in (tmp_path / "pretrain" / "metrics.jsonl").read_text().splitlines()]
+    assert {row["event"] for row in events} == {"startup", "optimizer_progress", "epoch"}
 
 
 def test_embedding_cache_resumes_after_committed_chunks(tmp_path, monkeypatch):
@@ -388,6 +492,70 @@ def test_embedding_cache_resumes_after_committed_chunks(tmp_path, monkeypatch):
         torch.testing.assert_close(torch.stack(cache.read(rows)), expected, atol=0, rtol=0)
     finally:
         cache.close()
+
+
+@pytest.mark.parametrize("damage", ["missing", "invalid_sqlite", "valid_size_payload", "invalid_key", "rollback"])
+def test_cache_verifies_completed_cursors_and_repairs_only_affected_year(tmp_path, monkeypatch, damage):
+    import sqlite3
+    from contextlib import closing
+
+    class Encoder(torch.nn.Module):
+        registry = DriverRegistry()
+        provenance = {"weights_sha256": "test", "query_version": "test", "preprocessing_version": "test",
+                      "sampling": {}, "drivers": {}, "model_config": {"latent_dim": 2}}
+
+        def make_gatherer(self):
+            return SimpleNamespace(registry=self.registry, sources={})
+
+        def forward(self, batch):
+            seen.extend(batch[:, 0].tolist())
+            return batch
+
+    seen = []
+    encoder = Encoder()
+    rows = [{"query": QuerySpec(i, 10, f"{year}-01-01", f"{year}-01-02"), "product": "tem_emission"}
+            for year, indices in ((2020, (0, 1, 2)), (2021, (10, 11))) for i in indices]
+    rows.append(rows[0])
+    config = {"cache_path": tmp_path / "cache", "cache_dtype": "float16", "cache_chunk_rows": 2}
+    partitions = [([rows], {"split": "train"})]
+    monkeypatch.setattr(data.MoECollator, "gather_context", lambda _, row: row["query"] if row["query"].lat != 2 else None)
+    monkeypatch.setattr(EnvironmentalCollator, "collate_contexts",
+                        lambda _, queries: torch.tensor([[q.lat, q.lon] for q in queries], dtype=torch.float32))
+
+    def build(active):
+        return build_embedding_cache(config, active, encoder, torch.device("cpu"), batch_size=2)
+
+    shard = config["cache_path"] / "2020.sqlite3"
+    if damage == "rollback":
+        build([([rows[:2]], {"split": "train"})])
+        backup = shard.read_bytes()
+    result = build(partitions)
+    assert result["shards"][2020]["keys"] == 3 and result["shards"][2020]["absent"] == 1
+    assert result["shards"][2021]["embeddings"] == 2
+    healthy = (config["cache_path"] / "2021.sqlite3").read_bytes()
+    if damage == "missing":
+        shard.unlink()
+    elif damage == "invalid_sqlite":
+        shard.write_bytes(b"invalid database")
+    elif damage == "rollback":
+        shard.write_bytes(backup)
+    else:
+        with closing(sqlite3.connect(shard)) as db, db:
+            db.execute("UPDATE embeddings SET latent = zeroblob(4) WHERE latent IS NOT NULL" if damage == "valid_size_payload"
+                       else "UPDATE embeddings SET query = zeroblob(length(query)) WHERE latent IS NULL")
+    seen.clear()
+    repaired = build(partitions)
+    assert repaired["recovered_years"] == [2020]
+    assert repaired["splits"]["train"]["scanned"] == len(rows)
+    assert seen == [0, 1] and repaired["shards"] == result["shards"]
+    assert (config["cache_path"] / "2021.sqlite3").read_bytes() == healthy
+    with closing(EmbeddingCache(config, encoder.provenance)) as cache:
+        read = cache.read(rows)
+        assert read[2] is None
+        assert torch.equal(read[-1], torch.tensor([0., 10.]))
+    seen.clear()
+    assert build(partitions)["recovered_years"] == []
+    assert seen == []
 
 
 @pytest.mark.parametrize("interruption_split", ["train", "validation"])
@@ -487,8 +655,9 @@ def test_real_tem_query_centers_match_native_labels_and_era5(product, raw_lat, r
         saved = grid.sample(t, y * len(grid.lon) + x, variable)
         assert saved["target"] == raw == value
     query = saved["query"]
-    assert (query.lat, query.lon, query.delta_lat, query.delta_lon) == (40.25, raw_lon + .25, .5, .5)
-    assert (float(grid.lat.min()), float(grid.lat.max())) == (-89.75, 89.75)
+    assert (query.lat, query.lon, query.delta_lat, query.delta_lon) == (raw_lat + .25, raw_lon + .25, .5, .5)
+    assert (float(grid.lat[grid.physical_lat].min()), float(grid.lat[grid.physical_lat].max())) == (
+        -89.75 if product == "tem_emission" else -89.25, 89.75)
     assert (float(grid.lon.min()), float(grid.lon.max())) == (-179.75, 179.75)
     source = load_config("encoding/configs/environmental_jepa.yaml")["registry"]["sources"][0]
     registry = DriverRegistry.from_dict({"sources": [source]})
@@ -497,7 +666,7 @@ def test_real_tem_query_centers_match_native_labels_and_era5(product, raw_lat, r
         context = MultiResolutionGatherer(registry, sources, {"history_days": 2}).gather(query)
         pairs = np.unique(context.blocks[0].metadata[:, :2], axis=0)
         assert len(pairs) == 9
-        assert np.array_equal(np.unique(pairs[:, 0]), [40.0, 40.25, 40.5])
+        assert np.array_equal(np.unique(pairs[:, 0]), [raw_lat, raw_lat + .25, raw_lat + .5])
         assert np.array_equal(np.unique(pairs[:, 1]), [raw_lon, raw_lon + .25, raw_lon + .5])
     finally:
         for source in sources.values():

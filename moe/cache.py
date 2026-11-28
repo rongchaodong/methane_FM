@@ -2,15 +2,18 @@
 
 from collections import OrderedDict, defaultdict
 from contextlib import closing
+from datetime import timedelta
 import hashlib
 from itertools import islice
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import sqlite3
 import struct
+import sys
 from tempfile import NamedTemporaryFile
-from time import perf_counter
+from time import perf_counter, time_ns
 
 import numpy as np
 import torch
@@ -18,16 +21,18 @@ from torch.utils.data import DataLoader
 
 from encoding.gather import MultiResolutionGatherer
 from encoding.sources import build_data_sources
-from encoding.specs import EPOCH, as_datetime
-from encoding.training import source_cache_options, to_device
+from encoding.specs import EPOCH, MAX_QUERY_WIDTH_DEGREES, as_datetime
+from encoding.training import directory_lock, source_cache_options, to_device
 
 from .data import DATA_QUERY_VERSION, GATHER_MODES, GRID_PRODUCTS, MoECollator, MoEDatasetAdapter, ShardBatchSampler
-from .encoder import EMBEDDING_VERSION_KEYS, driver_inventory
+from .encoder import EMBEDDING_VERSION_KEYS, EnvironmentalEmbedding, driver_inventory, runtime_versions, weights_fingerprint
 
 
-CACHE_FORMAT = 3
+CACHE_FORMAT = 4
 STORAGE_DTYPES = {"float32": "<f4", "float16": "<f2"}
 INFERENCE_DTYPES = {"fp32": "float32", "bf16": "bfloat16"}
+QUERY_KEY = struct.Struct("<ddddqq?")
+HASH_MODULUS = 2**256
 
 
 def _write_json(path, value, *, create=False):
@@ -53,14 +58,18 @@ def _key(query, simulation):
         elapsed = time - EPOCH
         return (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
 
-    return query.start_time.year, struct.pack(
-        "<ddddqq?", query.lat, query.lon, query.delta_lat, query.delta_lon,
+    return query.start_time.year, QUERY_KEY.pack(
+        query.lat, query.lon, query.delta_lat, query.delta_lon,
         micros(query.start_time), micros(query.end_time), simulation,
     )
 
 
+def _row_hash(key, value):
+    return int.from_bytes(hashlib.sha256(key + (value if value is not None else b"")).digest(), "big")
+
+
 class EmbeddingCache:
-    def __init__(self, config, encoder_metadata, *, create=False):
+    def __init__(self, config, encoder_metadata, *, create=False, producer=None):
         self.path = Path(config["cache_path"])
         metadata_path = self.path / "metadata.json"
         if self.path.is_file() or (not metadata_path.is_file() and not create):
@@ -76,7 +85,10 @@ class EmbeddingCache:
         metadata.update(format_version=CACHE_FORMAT, data_query_version=DATA_QUERY_VERSION,
                         gather_mode=gather_mode, simulation_daily_start=as_datetime(
                             config.get("simulation_daily_start", "1979-01-01")).isoformat(),
-                        latent_dim=self.latent_dim, encoding_dtype=encoding_dtype, storage_dtype=dtype)
+                        latent_dim=self.latent_dim, encoding_dtype=encoding_dtype, storage_dtype=dtype,
+                        software={**runtime_versions(), "sqlite": sqlite3.sqlite_version})
+        if create:
+            metadata["producer"] = producer or {"mode": "provided_embeddings"}
         if create and not metadata_path.is_file():
             self.path.mkdir(parents=True, exist_ok=True)
             if any(self.path.glob("*.sqlite3")):
@@ -86,6 +98,7 @@ class EmbeddingCache:
         for key, value in metadata.items():
             if stored.get(key) != value:
                 raise ValueError(f"Embedding cache version differs in {key} at {self.path}. Build in a new directory.")
+        self.identity = hashlib.sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()
         self.writable = create
         self.pid = None
         self.connections = OrderedDict()
@@ -94,20 +107,27 @@ class EmbeddingCache:
     def keys(samples):
         return [_key(sample["query"], sample["product"] in GRID_PRODUCTS) for sample in samples]
 
-    def _connection(self, year):
+    def _connection(self, year, *, create_shard=False):
         pid = os.getpid()
         if self.pid != pid:
             self.close()
             self.pid = pid
         if year not in self.connections:
             path = (self.path / f"{year}.sqlite3").resolve()
-            if not self.writable and not path.exists():
+            new = not path.exists()
+            if new and not create_shard:
                 return None
-            uri = f"{path.as_uri()}?mode={'rwc' if self.writable else 'ro'}"
+            mode = "rwc" if new else "rw" if self.writable else "ro"
+            uri = f"{path.as_uri()}?mode={mode}"
             connection = sqlite3.connect(uri, uri=True, timeout=60)
             connection.execute("PRAGMA cache_size = -4096")
-            if self.writable:
-                connection.execute("CREATE TABLE IF NOT EXISTS embeddings (query BLOB PRIMARY KEY, latent BLOB) WITHOUT ROWID")
+            if new:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("CREATE TABLE embeddings (query BLOB PRIMARY KEY, latent BLOB) WITHOUT ROWID")
+                    connection.execute("CREATE TABLE shard_state (year INTEGER PRIMARY KEY, identity TEXT NOT NULL, "
+                                       "keys INTEGER NOT NULL, absent INTEGER NOT NULL, checksum TEXT NOT NULL)")
+                    connection.execute("INSERT INTO shard_state VALUES (?, ?, 0, 0, ?)", (year, self.identity, "0" * 64))
             self.connections[year] = connection
             if len(self.connections) > 4:
                 self.connections.popitem(last=False)[1].close()
@@ -159,21 +179,81 @@ class EmbeddingCache:
                 value = array.tobytes()
             groups[year].append((key, value))
         for year, items in groups.items():
-            connection = self._connection(year)
+            connection = self._connection(year, create_shard=True)
             with connection:
-                connection.executemany("INSERT OR IGNORE INTO embeddings VALUES (?, ?)", items)
+                connection.execute("BEGIN IMMEDIATE")
+                count = absent = checksum = 0
+                for key, value in items:
+                    inserted = connection.execute("INSERT OR IGNORE INTO embeddings VALUES (?, ?)", (key, value)).rowcount
+                    if inserted:
+                        count += 1
+                        absent += value is None
+                        checksum += _row_hash(key, value)
+                if count:
+                    (previous,) = connection.execute("SELECT checksum FROM shard_state WHERE year = ?", (year,)).fetchone()
+                    combined = (int(previous, 16) + checksum) % HASH_MODULUS
+                    connection.execute("UPDATE shard_state SET keys = keys + ?, absent = absent + ?, checksum = ? WHERE year = ?",
+                                       (count, absent, f"{combined:064x}", year))
+
+    def inspect_shards(self, years=None):
+        """Verify SQLite pages and the contents committed in each year's transaction."""
+        self.close()
+        if years is None:
+            years = {int(path.stem) for path in self.path.glob("*.sqlite3")}
+        reports, errors = {}, {}
+        for year in sorted(years):
+            path = (self.path / f"{year}.sqlite3").resolve()
+            try:
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+                with closing(sqlite3.connect(f"{path.as_uri()}?mode={'rw' if self.writable else 'ro'}", uri=True)) as db:
+                    if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                        raise ValueError("SQLite quick_check failed")
+                    saved = db.execute("SELECT year, identity, keys, absent, checksum FROM shard_state").fetchall()
+                    count = absent = checksum = 0
+                    for key, value in db.execute("SELECT query, latent FROM embeddings"):
+                        lat, lon, dy, dx, start, end, _ = QUERY_KEY.unpack(key)
+                        if (key[-1] not in (0, 1) or not isfinite(lat) or not isfinite(lon)
+                                or not -90 <= lat <= 90 or not -180 <= lon < 180
+                                or not (0 <= dy <= MAX_QUERY_WIDTH_DEGREES and 0 <= dx <= MAX_QUERY_WIDTH_DEGREES)
+                                or start >= end or (EPOCH + timedelta(microseconds=start)).year != year):
+                            raise ValueError("Invalid embedding key")
+                        if value is not None and (len(value) != self.latent_dim * self.dtype.itemsize
+                                                  or not np.isfinite(np.frombuffer(value, dtype=self.dtype)).all()):
+                            raise ValueError("Invalid embedding payload")
+                        count += 1
+                        absent += value is None
+                        checksum += _row_hash(key, value)
+                    checksum_hex = f"{checksum % HASH_MODULUS:064x}"
+                    if saved != [(year, self.identity, count, absent, checksum_hex)]:
+                        raise ValueError("Embedding shard identity, count or checksum mismatch")
+                    reports[year] = {"keys": count, "embeddings": count - absent, "absent": absent,
+                                     "content_checksum": checksum_hex}
+            except (sqlite3.DatabaseError, ValueError, FileNotFoundError, struct.error, OverflowError, TypeError) as error:
+                errors[year] = str(error)
+        return reports, errors
 
     def close(self):
         for connection in self.connections.values():
             connection.close()
         self.connections.clear()
 
+    def committed_shards(self, years):
+        result = {}
+        for year in years:
+            connection = self._connection(year)
+            if connection is None:
+                raise FileNotFoundError(self.path / f"{year}.sqlite3")
+            count, checksum = connection.execute("SELECT keys, checksum FROM shard_state WHERE year = ?", (year,)).fetchone()
+            result[str(year)] = {"keys": count, "content_checksum": checksum}
+        return result
+
 
 def save_embeddings(path, entries, encoder_metadata, *, simulation=False, dtype="float32", gather_mode="history",
                     simulation_daily_start="1979-01-01"):
     config = {"cache_path": path, "cache_dtype": dtype, "gather_mode": gather_mode,
               "simulation_daily_start": simulation_daily_start}
-    with closing(EmbeddingCache(config, encoder_metadata, create=True)) as cache:
+    with directory_lock(Path(path), ".cache.lock"), closing(EmbeddingCache(config, encoder_metadata, create=True)) as cache:
         rows = {}
         for query, latent in entries:
             rows[_key(query, simulation)] = latent
@@ -216,7 +296,7 @@ class CachePreparation:
         return counted
 
     def __getitem__(self, request):
-        scanned, missing = request
+        scanned, years, missing = request
         if self.collator is None:
             self._open()
         started = perf_counter()
@@ -230,7 +310,7 @@ class CachePreparation:
                 contexts.append(context)
         loaded = perf_counter()
         inputs = self.collator.environmental_collator.collate_contexts(contexts) if contexts else None
-        return {"scanned": scanned, "keys": keys, "absent": absent, "inputs": inputs,
+        return {"scanned": scanned, "years": years, "keys": keys, "absent": absent, "inputs": inputs,
                 "native_read_seconds": loaded - started, "collate_seconds": perf_counter() - loaded,
                 "native_reads": self.reads}
 
@@ -288,16 +368,64 @@ def _rows_for_cache(segment, block_rows, skipped, location_year):
     yield from (dataset.cache_batch(indices) for indices in sampler)
 
 
+def _new_cursor():
+    return {"batches": 0, "encoded": 0, "scanned": 0, "shards": {}}
+
+
+def _recover_shards(cache):
+    cursors = {path: json.loads(path.read_text()) for path in cache.path.glob("build-*.json")}
+    expected_years = {int(year) for state in cursors.values() for year in state["shards"]}
+    years = expected_years | {int(path.stem) for path in cache.path.glob("*.sqlite3")}
+    healthy, errors = cache.inspect_shards(years)
+    for state in cursors.values():
+        for label, expected in state["shards"].items():
+            year = int(label)
+            actual = healthy.get(year)
+            if actual is not None and (actual["keys"] < expected["keys"] or (
+                    actual["keys"] == expected["keys"] and actual["content_checksum"] != expected["content_checksum"])):
+                errors[year] = "Shard contents predate or differ from a committed cursor"
+    repair = set(errors)
+    for year, error in errors.items():
+        print(f"Repairing cache shard {year}: {error}", file=sys.stderr, flush=True)
+        prefix = cache.path / f"{year}.sqlite3"
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            path = prefix.with_name(prefix.name + suffix)
+            if path.exists():
+                path.rename(path.with_name(f"{path.name}.damaged-{time_ns()}"))
+        healthy.pop(year, None)
+    for path, state in cursors.items():
+        if repair.intersection(map(int, state["shards"])):
+            _write_json(path, _new_cursor())
+    return healthy, sorted(repair)
+
+
 @torch.inference_mode()
 def build_embedding_cache(config, partitions, encoder, device, batch_size):
-    expected = {name: [{key: value for key, value in file.items() if key != "sha256"} for file in files]
+    if isinstance(encoder, EnvironmentalEmbedding):
+        if weights_fingerprint(encoder.encoder.state_dict()) != encoder.provenance["weights_sha256"]:
+            raise ValueError("Frozen Encoder weights differ from the Cache provenance")
+        if driver_inventory(encoder.registry, sample_large=True) != encoder.provenance["drivers"]:
+            raise ValueError("Environmental driver files differ from the Cache provenance")
+    expected = {name: [{key: value for key, value in file.items() if key not in {"sha256", "sample_sha256"}} for file in files]
                 for name, files in encoder.provenance["drivers"].items()}
     chunk_rows = config.get("cache_chunk_rows", 4096)
     options = config.get("cache_export", {})
     precision = options.get("precision", "fp32")
+    reader_keys = {"num_workers", "prefetch_factor", "pin_memory", "source_cache"}
     encoder.eval()
     totals = {}
-    with closing(EmbeddingCache(config, encoder.provenance, create=True)) as cache:
+    producer = {"mode": "batched_encoder", "device_type": device.type,
+                "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+                "cuda": torch.version.cuda if device.type == "cuda" else None,
+                "float32_matmul_precision": torch.get_float32_matmul_precision(),
+                "default_batch_size": options.get("batch_size", batch_size),
+                "cache_export": {key: value for key, value in options.items() if key not in reader_keys}}
+    with directory_lock(Path(config["cache_path"]), ".cache.lock"), closing(
+            EmbeddingCache(config, encoder.provenance, create=True, producer=producer)) as cache:
+        if driver_inventory(encoder.registry, hash_small=False) != expected:
+            raise ValueError("Environmental driver files changed before the cache build")
+        reports, recovered = _recover_shards(cache)
+        updated_years = set()
         for segments, provenance in partitions:
             split = provenance["split"]
             totals[split] = {"batches": 0, "encoded": 0, "scanned": 0}
@@ -311,30 +439,34 @@ def build_embedding_cache(config, partitions, encoder, device, batch_size):
                     block_rows = min(block_rows, batch)
                 location_year = options.get("location_year", False)
                 with closing(CachePreparation(config, encoder)) as preparation:
-                    traversal = json.dumps(["location_year_v1", provenance, index, block_rows, location_year],
+                    traversal = json.dumps(["location_year_v2", provenance, index, len(segment), block_rows, location_year],
                                            sort_keys=True).encode()
                     cursor = cache.path / f"build-{hashlib.sha256(traversal).hexdigest()[:24]}.json"
-                    state = json.loads(cursor.read_text()) if cursor.is_file() else {"batches": 0, "encoded": 0, "scanned": 0}
+                    state = json.loads(cursor.read_text()) if cursor.is_file() else _new_cursor()
+                    if not 0 <= state["scanned"] <= len(segment) or bool(state["scanned"]) != bool(state["shards"]):
+                        raise ValueError(f"Invalid cache cursor membership: {cursor}")
                     rows, processed = {}, 0
+                    pending_years = set()
 
                     def commit():
                         if driver_inventory(encoder.registry, hash_small=False) != expected:
                             raise ValueError("Environmental driver files changed during the cache build")
                         cache.write(rows)
+                        updated_years.update(year for year, _ in rows)
+                        state["shards"].update(cache.committed_shards(pending_years))
                         _write_json(cursor, state)
-                        print(json.dumps({"event": "cache_progress", "split": split, "segment": index,
-                                          "product": product, "segment_labels": len(segment), **state}), flush=True)
                         rows.clear()
+                        pending_years.clear()
 
                     def requests():
                         for samples in _rows_for_cache(segment, block_rows, state["batches"], location_year):
                             keys = cache.keys(samples)
                             found = cache.lookup(keys)
-                            yield len(samples), {key: sample for key, sample in zip(keys, samples)
-                                                 if key not in found and key not in rows}
+                            yield len(samples), sorted({year for year, _ in keys}), {
+                                key: sample for key, sample in zip(keys, samples) if key not in found and key not in rows}
 
                     cache.close()
-                    loader = cache_block_loader(preparation, requests(), options, device)
+                    loader = cache_block_loader(preparation, requests(), options, device) if state["scanned"] < len(segment) else ()
                     for payload in loader:
                         if payload["inputs"] is not None:
                             latents = encode_cache_block(encoder, payload["inputs"], device, batch, precision,
@@ -346,6 +478,7 @@ def build_embedding_cache(config, partitions, encoder, device, batch_size):
                             rows.setdefault(key, None)
                         state["batches"] += 1
                         state["scanned"] += payload["scanned"]
+                        pending_years.update(payload["years"])
                         processed += payload["scanned"]
                         if processed >= chunk_rows:
                             commit()
@@ -354,8 +487,14 @@ def build_embedding_cache(config, partitions, encoder, device, batch_size):
                         commit()
                     if state["scanned"] != len(segment):
                         raise ValueError("Cache traversal does not match the frozen split size")
-                    for name, value in state.items():
-                        totals[split][name] += value
+                    for name in totals[split]:
+                        totals[split][name] += state[name]
                 if hasattr(segment, "close"):
                     segment.close()
-    return {"cache_path": str(config["cache_path"]), "splits": totals}
+        changed, errors = cache.inspect_shards(updated_years)
+        if errors:
+            raise ValueError(f"Committed embedding shards failed verification: {errors}")
+        reports.update(changed)
+    return {"cache_path": str(config["cache_path"]), "splits": totals, "shards": reports,
+            "recovered_years": [year for year in recovered if year in reports],
+            "recovery_pending_years": [year for year in recovered if year not in reports]}

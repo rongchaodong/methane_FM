@@ -1,30 +1,12 @@
-import os
-import random
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
-import numpy as np
 import torch
+
+from encoding.training import _save_checkpoint, restore_rng, rng_state
 
 from .encoder import EMBEDDING_VERSION_KEYS, weights_fingerprint
 
-FORMAT_VERSION = 3
-
-
-def rng_state(device=None):
-    kind, state, index, has_gauss, cached = np.random.get_state()
-    return {"python": random.getstate(), "numpy": (kind, state.tolist(), index, has_gauss, cached),
-            "torch": torch.get_rng_state(),
-            "cuda": torch.cuda.get_rng_state(device) if device is not None and device.type == "cuda" else None}
-
-
-def restore_rng(state, device):
-    random.setstate(state["python"])
-    kind, values, index, has_gauss, cached = state["numpy"]
-    np.random.set_state((kind, np.array(values, dtype=np.uint32), index, has_gauss, cached))
-    torch.set_rng_state(state["torch"].cpu())
-    if device.type == "cuda":
-        torch.cuda.set_rng_state(state["cuda"].cpu(), device)
+FORMAT_VERSION = 4
 
 
 def save_checkpoint(path, model, encoder, effective_config, *, stage, criterion=None,
@@ -33,6 +15,7 @@ def save_checkpoint(path, model, encoder, effective_config, *, stage, criterion=
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "format_version": FORMAT_VERSION,
+        "signature_statistics_dtype": "float64",
         "stage": stage,
         "effective_config": effective_config,
         "model_config": model.metadata(),
@@ -48,22 +31,13 @@ def save_checkpoint(path, model, encoder, effective_config, *, stage, criterion=
         "teacher": teacher,
         "rng": rng_state(next(model.parameters()).device),
     }
-    # Publish atomically on the same filesystem so an interrupted write leaves the previous checkpoint intact.
-    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
-        temp_path = Path(stream.name)
-        try:
-            torch.save(payload, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(temp_path, path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+    _save_checkpoint(path, payload)
     return path
 
 
 def load_checkpoint(path, map_location="cpu"):
     payload = torch.load(path, map_location=map_location, weights_only=True)
-    if payload.get("format_version") != FORMAT_VERSION:
+    if payload.get("format_version") not in (3, FORMAT_VERSION):
         raise ValueError(f"Incompatible MoE checkpoint: {path}. Start a new MoE run with an explicit JEPA encoder "
                          "and the existing Task 1 split manifests.")
     return payload

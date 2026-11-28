@@ -10,6 +10,7 @@ import numpy as np
 EPOCH = datetime(1970, 1, 1)
 MAX_QUERY_WIDTH_DEGREES = 2.0
 DEFAULT_MAX_TOKENS = 5120
+QUERY_VERSION = "encoding-query-spec-v3"
 
 
 def as_datetime(value):
@@ -103,6 +104,7 @@ class DataSourceSpec:
     frequency: str
     coordinates: tuple = ()
     format: str = "netcdf"
+    center_offset: tuple = (0.0, 0.0)
 
     def __post_init__(self):
         resolution, coordinates = tuple(self.resolution), tuple(self.coordinates)
@@ -119,8 +121,14 @@ class DataSourceSpec:
             raise ValueError(f"{self.name}: coordinates must list latitude, longitude, and any time axis")
         if self.format == "netcdf" and not coordinates and resolution != (180, 360):
             raise ValueError(f"{self.name}: global annual tables require resolution [180, 360]")
+        offset = tuple(self.center_offset)
+        if len(offset) != 2 or not all(np.isfinite(offset)):
+            raise ValueError(f"{self.name}: center_offset requires finite latitude and longitude offsets")
+        if any(offset) and (self.format != "netcdf" or len(coordinates) < 2):
+            raise ValueError(f"{self.name}: center_offset requires NetCDF spatial coordinates")
         object.__setattr__(self, "resolution", resolution)
         object.__setattr__(self, "coordinates", coordinates)
+        object.__setattr__(self, "center_offset", offset)
 
 
 class DriverRegistry:
@@ -162,6 +170,8 @@ class DriverRegistry:
             sources.append({"name": source.name, "resolution": list(source.resolution),
                             "frequency": source.frequency, "coordinates": list(source.coordinates),
                             "format": source.format, "drivers": drivers})
+            if any(source.center_offset):
+                sources[-1]["center_offset"] = list(source.center_offset)
         return {"sources": sources, "driver_order": list(self.drivers)}
 
     @classmethod

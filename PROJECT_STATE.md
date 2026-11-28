@@ -1,5 +1,7 @@
 # 项目状态
 
+当前入口和数据版本见文末 Task 6A。较早条目记录当时的实现和结果。
+
 - 已完成 ERA5 Daily 下载与单位转换脚本，属于数据准备的第一步；入口及命令见 README。下载器支持 `--variable` 指定单变量；仅在启动时检查完成状态，并发任务需按年份或变量错开。
 - 关键约定：1979–2025、UTC 逐日，每次请求一个变量的一整年，顺序下载；`tp` 用 Sum，其余用 Mean。保留原始 0.25° 格点；PREC 仅乘 1000，VAPR 保持原 Magnus 公式。
 - 验证：用户网页实测 cost 限额 400、两个变量 760；1979 年 t2m 已实际下载为 NetCDF4（365 天、721×1440），整场分块读取通过。下载器兼容直接 NetCDF 与 ZIP，按真实格式保存及归位。
@@ -11,7 +13,7 @@
 - `encoding/configs/environmental_jepa.yaml` 默认用 CUDA BF16 训练 4 轮本地示例。全球计划使用显式 `--plan-global`，全球训练使用显式 `--global`。训练目录包含 `last.pt`、`encoder.pt` 和 `train.log`。Git 忽略本地数据和训练产物。
 - Task 2 的模拟、单阶段观测微调与候选适配全程冻结 Encoder。MoE 保留四个初始残差专家、独立 Dense Router 和有符号 Emission、Uptake 输出。历史 debug 配置指向 `soil_5km_trial_4/encoder.pt`。
 - 2026-11-24 已生成 v2 模拟和初始观测清单 `moe/runs/splits-v2/`。正式模拟从 1979 年起读取全部有效标签，各产品末段整年验证，合计 Training 722,125,611、Validation 180,112,662。位图和原 NetCDF 分块支持完整 epoch 中断恢复。站内时间划分为 FLUXNET 23,954 / 7,982 / 7,982、Chamber 4,313 / 1,247 / 1,276。固定清单约束后续 cohort 与 Replay 的训练和留出角色。
-- TEM 日排放使用南边界加半格，月氧化使用北边界减半格。真实 TEM 原索引、Query 和 ERA5 交集已核对。Chamber 直接读取既有月值并保留有效零。旧清单和旧 embedding cache 由版本检查隔离。数据规则和重建命令见 `moe/README.md`。
+- v2 当时对 TEM 日排放使用原纬度加半格，对月氧化使用原纬度减半格。Task 6A 已纠正月产品的配准。Chamber 直接读取已有月值并保留有效零。数据规则和重建命令见 `moe/README.md`。
 - Task 1 全量位图约 399 MB。正式 batch size 8 下有约 9,027 万训练 batch 和 2,251 万验证 batch。
 - 2026-11-24 Task 2 使用全量 Training 的流式矩。Emission 的 `mean=131.356484, std=324.594291`，Uptake 的 `mean=-0.595501, std=2.062101`。微调与 continual 继承标签尺度，默认分别关闭 Replay、蒸馏、源校准与正则。默认 MSE、两任务权重 1.0、固定温度 1.0。模型选择用固定 Validation 方案下的加权归一化 MSE，完整 epoch 仍报告全部 Validation。
 - TEM 日排放占 96.15% Training 标签。batch size 8 的全量批次中，排放 86,794,659 批，Uptake 3,471,644 批。任务频率维持原序列，训练日志分别记录样本、optimizer 步数和共享梯度。TEM 月氧化的旧符号统计覆盖 1950–2020 全文件，v2 覆盖 1979–2020，已用原文件重算核对。
@@ -31,3 +33,12 @@
 - 正式验证使用 `validation_queries_v2.json` 的 64,662 条固定 Query，覆盖全部 16,782 个有效粗格。动态训练窗口止于 2021 年起点，验证窗口为 2021–2025，二者的动态日期交集为零。以 30、90、180、365 天历史做配对消融时，显式使用 54,082 条共同 Query。每轮完整验证按样本汇总并选 `best.pt`，另有分层指标、组等权指标、latent variance 和天气诊断。
 - 全球训练按同支持和 Context 长度合并批次。RTX 5000 Ada 上以 4 倍训练批大小、独立 8 倍验证批大小、各 8 个 reader 起步。20 轮包含 1,262,536 条训练序列和 36,929 次计划更新。每轮含完整验证的短跑外推为 4 轮约 0.9–1.0 小时，20 轮约 4.3–4.9 小时。真实 CUDA 40 步中断并续至 42 步通过。
 - Cache v3 支持产品级推理 batch、专用 reader 进程及按年和位置遍历冻结位图。完整 TEM location-year 的空间编码从 4,505 降至 455 次，FP32 与逐 Query 校验通过。冻结推理默认 FP32，缓存存储 FP16。真实连续面板的首轮外推约 10.3 天，其他地区小块约 53 天，主要限制来自 NFS NetCDF 读取。SQLite 空间按实测约 195 GB。正式全量产物待启动。
+
+## Task 6A（2026-11-28）
+
+- 第一次正式全球 JEPA 实际完成 4 轮并进入第 5 轮。旧 `best.pt` 为第 2 轮、第 3,733 步，`last.pt` 为第 5 轮、第 8,000 步，两份权重和原 v2 清单保留在 `encoding/model_save/environmental_jepa_global/`。
+- GMT 独立高程、SoilGrids 与 ERA5 支持 TEM Daily、TEM Monthly 有效行及四个粗静态驱动采用原坐标各加 0.25° 的格心。月产品原始 90° 行在 1950–2020 为空。v3 全球清单固定 64,469 条验证 Query，覆盖 16,312 个粗格，前四轮覆盖 235,440 个有效子格。v3 模拟清单实测 Training 722,125,611、Validation 180,112,662，三产品原生位图哈希均与 v2 相同。观测成员和权重逐项与 v2 相同。
+- `--epochs` 控制实际 JEPA 轮数。新全球目录 `environmental_jepa_global_v3/` 写入训练计划、固定验证和独立轮次 checkpoint。best 与 last 分别导出 Online Encoder 并记录权重身份。完成游标、epoch 批序哈希和 RNG 支持恢复。正式验证丢样本会阻止该轮选型。
+- 全球训练成批后打乱 8 批一组的块，四轮原纬度相关约 0.99，打乱后绝对值最高 0.125。CPU FP32 真实面板热页吞吐约 19.47 与 19.25–19.53 条/秒。两种训练默认终端简报并写 `metrics.jsonl`，JEPA 同时记录批及总体方差惩罚、Norm 与协方差谱。
+- MoE Signature FP64 写入 checkpoint v4。旧 v3 模型可加载现存统计量。正式训练校验成员和角色，微调继承模型及归一化，独立观测试验显式启用。TEM 月符号固定按原有有符号土壤汇解释，Chamber 保留重复 Query 和原始有效零，零值的生成谱系仍待确认。
+- Cache v4 用 SQLite 年分片检测缺失、损坏及游标回退。真实 6 条 Query 的 CPU smoke 恢复了单个缺失年份并复用完整分片。真实 CPU JEPA 和 debug MoE 短跑通过。CPU 单线程确定性模式下，全球第 2 至第 3 步恢复后的模型和 optimizer 与连续运行逐位一致。本次主机无可用 CUDA，v3 正式全球 JEPA、全量 Cache 与正式 MoE 尚未运行。

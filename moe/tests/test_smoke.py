@@ -90,10 +90,11 @@ def test_signature_and_function_preserving_split(temperature):
     routing = model(latent)["routing"].detach()
     for idx in (slice(0, 4), slice(4, 8)):
         model.signatures.update(latent[idx], routing[idx], mask[idx])
-    weights = routing * mask[..., None]
+    latent64 = latent.double()
+    weights = routing.double() * mask[..., None]
     mass = weights.sum(0)
-    mean = torch.einsum("bqk,bd->qkd", weights, latent) / mass.clamp_min(1e-10)[..., None]
-    var = (weights[..., None] * (latent[:, None, None, :] - mean).square()).sum(0)
+    mean = torch.einsum("bqk,bd->qkd", weights, latent64) / mass.clamp_min(1e-10)[..., None]
+    var = (weights[..., None] * (latent64[:, None, None, :] - mean).square()).sum(0)
     var = var / mass.clamp_min(1e-10)[..., None]
     torch.testing.assert_close(model.signatures.weight, mass)
     torch.testing.assert_close(model.signatures.mean, mean)
@@ -456,3 +457,56 @@ def test_stage_options_and_checkpoint_format(tmp_path):
     torch.save({"format_version": 1}, legacy)
     with pytest.raises(ValueError, match="Task 1 split manifests"):
         load_checkpoint(legacy)
+
+
+@pytest.mark.parametrize("prior", [2**25 - 2, 2**25, 350_000_000])
+def test_signature_accumulates_small_mass_at_full_training_scale(prior):
+    model = small_model()
+    signature = model.signatures
+    signature.weight.fill_(prior)
+    signature.mean.fill_(10000)
+    signature.m2.fill_(prior * 0.125)
+    values = torch.tensor([9998, 10000, 10004, 10006, 10008, 10010, 10014, 10016], dtype=torch.float32)
+    latent = values[:, None].expand(-1, model.latent_dim)
+    route = torch.full((8, 2, model.num_experts), .25)
+    route[:, :, 0] = 2**-12
+    mask = torch.tensor([[1., 0.]]).expand(8, -1)
+    signature.update(latent, route, mask)
+    mass = route[:, 0, :].double().sum(0)
+    total = prior + mass
+    fraction = mass / total
+    delta = values.double() - 10000
+    torch.testing.assert_close(signature.weight[0], total, rtol=0, atol=0)
+    torch.testing.assert_close(signature.mean[0, :, 0], 10000 + fraction * delta.mean(), rtol=0, atol=1e-12)
+    expected_var = prior / total * .125 + fraction * delta.square().mean() - (fraction * delta.mean()).square()
+    torch.testing.assert_close(signature.variance[0, :, 0], expected_var, rtol=1e-13, atol=1e-14)
+    assert signature.distances(latent).dtype == torch.float32
+    model.half()
+    torch.testing.assert_close(model.signatures.weight[0], total, rtol=0, atol=0)
+    assert model.signatures.mean.dtype == torch.float64 and next(model.router.parameters()).dtype == torch.float16
+
+
+def test_legacy_fp32_signatures_load_and_continue_in_fp64(tmp_path):
+    model = small_model()
+    model.signatures.weight.fill_(2**25)
+    model.signatures.mean.fill_(2.)
+    model.signatures.m2.fill_(2**25)
+    path = tmp_path / "legacy.pt"
+    save_checkpoint(path, model, encoder_fixture(), {}, stage="pretrain")
+    payload = load_checkpoint(path)
+    assert payload["signature_statistics_dtype"] == "float64"
+    payload["format_version"] = 3
+    payload.pop("signature_statistics_dtype")
+    for name in ("weight", "mean", "m2"):
+        key = f"signatures.{name}"
+        payload["model"][key] = payload["model"][key].float()
+    torch.save(payload, path)
+    restored = restore_model(load_checkpoint(path))
+    assert restored.signatures.weight.dtype == torch.float64
+    assert torch.equal(restored.signatures.variance, torch.ones_like(restored.signatures.mean))
+    mask = torch.tensor([[1., 0.]]).expand(8, -1)
+    restored.signatures.update(torch.ones((8, model.latent_dim)), torch.full((8, 2, 4), .25), mask)
+    assert torch.equal(restored.signatures.weight[0], torch.full((4,), 2**25 + 2, dtype=torch.float64))
+    save_checkpoint(path, restored, encoder_fixture(), {}, stage="pretrain")
+    reloaded = restore_model(load_checkpoint(path))
+    assert torch.equal(reloaded.signatures.weight, restored.signatures.weight)
