@@ -100,10 +100,13 @@ def _raw_sign(raw, options):
     return "negative" if raw < 0 else "positive" if raw > 0 else "zero"
 
 
-def _sample(query, raw_target, site, product, options, *, weight=1.0, study=""):
+def label_factor(options, days):
     factor = options["conversion"] * options.get("sign", 1)
-    if options["input_unit"] == "mg_ch4_m2_month":
-        factor /= (query.end_time - query.start_time).days
+    return factor / days if options["input_unit"] == "mg_ch4_m2_month" else factor
+
+
+def _sample(query, raw_target, site, product, options, *, weight=1.0, study=""):
+    factor = label_factor(options, (query.end_time - query.start_time).days)
     target = float(raw_target) * factor
     target_type = options["target_type"]
     raw_sign = _raw_sign(raw_target, options)

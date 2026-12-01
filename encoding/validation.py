@@ -1,12 +1,13 @@
 """Sample-weighted and stratified JEPA evaluation."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import numpy as np
 import torch
 
 from .sampling import query_region, query_season
-from .specs import EPOCH
+from .dataset import EnvironmentalCollator
+from .specs import EPOCH, QuerySpec
 
 
 def pooled_variance_penalty(variance, target, weight):
@@ -21,12 +22,15 @@ class LatentMetrics:
         self.state = {} if state is None else state
 
     def update(self, output):
-        self._add("context", output["context_embedding"].detach().to(device="cpu", dtype=torch.float64))
+        self.update_embeddings(output["context_embedding"])
         for label, key in (("ema_target", "targets"), ("predictor", "predictions")):
             values = output[key].detach().to(device="cpu", dtype=torch.float64)
             self._add(label, values.flatten(0, 1))
             for name, horizon in zip(self.names, values.unbind(1)):
                 self._add(f"{label}_{name.removeprefix('target_').removesuffix('_loss')}", horizon)
+
+    def update_embeddings(self, embeddings):
+        self._add("context", embeddings.detach().to(device="cpu", dtype=torch.float64))
 
     def _add(self, name, vectors):
         dim = vectors.shape[-1]
@@ -132,3 +136,33 @@ class ValidationMetrics:
         if grouped:
             result["strata"] = grouped
         return result
+
+
+@torch.inference_mode()
+def weather_perturbations(encoder, gatherer, device, *, year, site=(40.25, -93.75)):
+    """Measure latent response to real weather swaps and reversed history."""
+    from .training import to_device
+
+    collator = EnvironmentalCollator(gatherer.registry)
+    day = datetime(year, 7, 1)
+    base, reference = [to_device(collator.collate_contexts([gatherer.gather_sequence(
+        QuerySpec(*site, date, date + timedelta(days=1)))]), device) for date in (day, day.replace(year=year - 1))]
+    base_mask, other_mask = base["dynamic_tokens"], reference["dynamic_tokens"]
+    original = encoder(base)
+    current = base["metadata"][:, 4] == base["query"][0, 4]
+    other_current = reference["metadata"][:, 4] == reference["query"][0, 4]
+    previous = base_mask & ~current
+    changed = {}
+    controls = ["reordered_history"]
+    if torch.equal(base["daily_dynamic_mask"], reference["daily_dynamic_mask"]):
+        controls += ["different_current_weather", "different_history"]
+    for name in controls:
+        values = base["values"].clone()
+        if name == "different_current_weather":
+            values[base_mask & current] = reference["values"][other_mask & other_current]
+        elif name == "different_history":
+            values[previous] = reference["values"][other_mask & ~other_current]
+        else:
+            values[previous] = values[previous].flip(0)
+        changed[name] = (encoder({**base, "values": values}) - original).float().square().mean().sqrt().item()
+    return changed

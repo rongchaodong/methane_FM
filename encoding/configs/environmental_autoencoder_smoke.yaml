@@ -1,0 +1,23 @@
+# Fixed real-data panel for numerical verification.
+scope: smoke
+environment_config: encoding/configs/environmental_jepa.yaml
+validation_manifest: encoding/model_save/environmental_jepa_global_v3/validation_queries_v3.json
+output_dir: encoding/runs/environmental_autoencoder_smoke_v1
+smoke_queries_per_stratum: 2
+weather_year: 2023
+normalization_queries_per_stratum: 2
+decoder_hidden_dim: 128
+targets: {static_per_variable: 4, dynamic_per_band: 2, change_pairs_per_band: 1, seed: 456}
+loss_weights: {static: 1.0, annual: 1.0, dynamic: 1.0, change: 0.25}
+training:
+  max_epochs: 12
+  early_stopping_patience: 0
+  learning_rate: 0.001
+  training_seed: 42
+  device: cuda
+  mixed_precision: bf16
+  cpu_threads: 2
+  checkpoint_interval: 10
+  num_workers: 0
+validation:
+  num_workers: 0

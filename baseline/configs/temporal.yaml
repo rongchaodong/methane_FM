@@ -1,0 +1,66 @@
+# Run from the repository root. Prepare the fixed manifest before fitting.
+scope: formal
+environment_config: encoding/configs/environmental_jepa.yaml
+source_manifest_dir: moe/runs/splits-v3
+manifest_dir: baseline/runs/manifests-v1
+output_dir: baseline/runs/temporal-v1
+cache_dir: baseline/runs/features-v1
+random_encoder_dir: baseline/runs/random-encoders-v1
+spatial_sampling_seed: 42
+encoder_seed: 42
+jepa:
+  checkpoint: encoding/model_save/environmental_jepa_global/best.pt
+  expected_best_epoch: 2
+  best_metric: loss
+autoencoder_export: encoding/runs/environmental_autoencoder_v1/seed-42/encoder_best.pt
+cache:
+  cache_dtype: float16
+  cache_chunk_rows: 32768
+  cache_export:
+    precision: fp32
+    location_year: true
+    batch_size: 256
+    batch_sizes: {tem_emission: 256, tem_uptake: 128, memo_uptake: 64, fluxnet: 256, chamber: 128}
+    block_rows_by_product: {tem_emission: 512, tem_uptake: 128, memo_uptake: 96, fluxnet: 256, chamber: 128}
+    num_workers: 4
+    pin_memory: true
+    prefetch_factor: 1
+    source_cache: {netcdf_chunk_cache_mib: 24}
+training:
+  max_epochs: 100
+  early_stopping_patience: 5
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  training_seed: 42
+  checkpoint_interval: 5000
+  device: cuda
+  mixed_precision: bf16
+  cpu_threads: 2
+  prefetch_factor: 1
+  pin_memory: true
+frozen:
+  features: cached
+  training_batch_size: 1024
+  validation_batch_size: 2048
+  testing_batch_size: 2048
+  num_workers: 0
+raw_reconstruction:
+  max_epochs: 100
+  early_stopping_patience: 10
+end_to_end:
+  training_batch_size: 32
+  validation_batch_size: 128
+  testing_batch_size: 128
+  num_workers: 4
+  gradient_clip: 1.0
+# Native-reader sweeps support different Training sizes by product.
+product_overrides:
+  frozen:
+    tem_emission: {training_batch_size: 512}
+    fluxnet: {training_batch_size: 512}
+    chamber: {training_batch_size: 256}
+  end_to_end:
+    tem_emission: {training_batch_size: 512, validation_batch_size: 256, testing_batch_size: 256}
+    tem_uptake: {training_batch_size: 256, validation_batch_size: 256, testing_batch_size: 256}
+    memo_uptake: {training_batch_size: 128, validation_batch_size: 256, testing_batch_size: 256}
+    fluxnet: {training_batch_size: 128, validation_batch_size: 256, testing_batch_size: 256}

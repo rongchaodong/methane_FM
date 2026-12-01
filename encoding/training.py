@@ -170,11 +170,11 @@ class QueryBatchSampler:
         return len(self.batches) - self.cursor
 
 
-def query_loader(dataset, sampler, options, device, seed):
+def query_loader(dataset, sampler, options, device, seed, *, collator=None):
     workers = options.get("num_workers", 0)
     settings = {"prefetch_factor": options.get("prefetch_factor", 2)} if workers else {}
     return DataLoader(dataset, batch_sampler=sampler, generator=torch.Generator().manual_seed(seed),
-                      collate_fn=EnvironmentalCollator(dataset.gatherer.registry), num_workers=workers,
+                      collate_fn=collator or EnvironmentalCollator(dataset.gatherer.registry), num_workers=workers,
                       pin_memory=options.get("pin_memory", device.type == "cuda"),
                       persistent_workers=bool(workers and options.get("persistent_workers", True)), **settings)
 

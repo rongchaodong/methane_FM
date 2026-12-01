@@ -87,6 +87,8 @@ class EmbeddingCache:
                             config.get("simulation_daily_start", "1979-01-01")).isoformat(),
                         latent_dim=self.latent_dim, encoding_dtype=encoding_dtype, storage_dtype=dtype,
                         software={**runtime_versions(), "sqlite": sqlite3.sqlite_version})
+        if "feature_identity" in config:
+            metadata["feature_identity"] = config["feature_identity"]
         if create:
             metadata["producer"] = producer or {"mode": "provided_embeddings"}
         if create and not metadata_path.is_file():
@@ -295,6 +297,12 @@ class CachePreparation:
             return read(entry, driver, positions, starts, lat_indices, lon_indices, allow_missing_dates)
         return counted
 
+    def gather_contexts(self, samples):
+        return self.collator.gather_contexts(samples)
+
+    def collate_contexts(self, contexts):
+        return self.collator.environmental_collator.collate_contexts(contexts)
+
     def __getitem__(self, request):
         scanned, years, missing = request
         if self.collator is None:
@@ -302,14 +310,14 @@ class CachePreparation:
         started = perf_counter()
         self.reads = []
         keys, contexts, absent = [], [], []
-        for key, context in zip(missing, self.collator.gather_contexts(list(missing.values()))):
+        for key, context in zip(missing, self.gather_contexts(list(missing.values()))):
             if context is None:
                 absent.append(key)
             else:
                 keys.append(key)
                 contexts.append(context)
         loaded = perf_counter()
-        inputs = self.collator.environmental_collator.collate_contexts(contexts) if contexts else None
+        inputs = self.collate_contexts(contexts) if contexts else None
         return {"scanned": scanned, "years": years, "keys": keys, "absent": absent, "inputs": inputs,
                 "native_read_seconds": loaded - started, "collate_seconds": perf_counter() - loaded,
                 "native_reads": self.reads}
@@ -400,7 +408,7 @@ def _recover_shards(cache):
 
 
 @torch.inference_mode()
-def build_embedding_cache(config, partitions, encoder, device, batch_size):
+def build_embedding_cache(config, partitions, encoder, device, batch_size, *, preparation_factory=CachePreparation):
     if isinstance(encoder, EnvironmentalEmbedding):
         if weights_fingerprint(encoder.encoder.state_dict()) != encoder.provenance["weights_sha256"]:
             raise ValueError("Frozen Encoder weights differ from the Cache provenance")
@@ -438,7 +446,7 @@ def build_embedding_cache(config, partitions, encoder, device, batch_size):
                 if not getattr(encoder, "recurrent", False):
                     block_rows = min(block_rows, batch)
                 location_year = options.get("location_year", False)
-                with closing(CachePreparation(config, encoder)) as preparation:
+                with closing(preparation_factory(config, encoder)) as preparation:
                     traversal = json.dumps(["location_year_v2", provenance, index, len(segment), block_rows, location_year],
                                            sort_keys=True).encode()
                     cursor = cache.path / f"build-{hashlib.sha256(traversal).hexdigest()[:24]}.json"

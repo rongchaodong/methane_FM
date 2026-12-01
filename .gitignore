@@ -225,6 +225,7 @@ __marimo__/
 /encoding/runs/
 /encoding/model_save/
 /moe/runs/
+/baseline/runs/
 .vscode/
 Drivers/
 log/

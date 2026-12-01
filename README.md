@@ -45,3 +45,113 @@ python -m encoding.train_environmental_jepa --global --epochs 4
 运行 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data` 核验 v3 模拟清单，初始观测将 `--stage` 改为 `finetune`。微调用 `--checkpoint` 继承 MoE 权重和 Training 归一化，或用 `--from-scratch` 标记独立的仅观测实验。 [MoE 训练、指标及恢复](moe/README.md)
 
 离线 Cache v4 按原生网格和连续时间块读取冻结清单，跨多个推理 batch 共享 Daily Spatial Embedding。结果写入按年分片的 SQLite，重跑构建命令可验证并恢复损坏年份。 [Cache 配置与续跑](moe/README.md#embedding-cache)
+
+## Task 6B 时序基线
+
+五个数据产品分别训练。四个固定特征实验只更新 `Input → Linear(32) → GELU → Linear(1)` 的回归头。端到端实验同一步更新空间 Cross Attention、GRU、时间读出和回归头。Encoder 沿用 Task 6A 的逐日原生空间读入、4 个注意力头、单层单向 GRU、独立初始状态和 90 天历史。当前 Query 内的状态读出 64 维向量。1979 年开头沿用已有 ERA5 可见范围。
+
+| 实验参数 | 输入 | 可训练／总参数 |
+|---|---|---:|
+| `raw` | 103 维原生驱动统计 | 3,361 / 3,361 |
+| `random` | 一次初始化后保存并冻结的 64 维 Encoder | 2,113 / 94,145 |
+| `jepa` | 历史 JEPA 第 2 轮的冻结 Online Encoder | 2,113 / 94,145 |
+| `end_to_end` | 随机初始化、与头联合训练的 64 维 Encoder | 94,145 / 94,145 |
+| `autoencoder` | 独立环境重建训练后导出的冻结 64 维 Encoder | 2,113 / 94,145 |
+
+历史 JEPA 权重的原训练几何早于 Task 6A。已知的第 2 轮权重通过 SHA-256、架构、驱动顺序、尺度及采样定义核验，通过已记录的粗静态格心偏移在统一的 v3 输入上执行。其他未识别的输入定义变化会拒绝加载。历史权重的 Global Validation Loss 为 0.329796。该组测量历史权重在修正输入上的迁移表现。
+
+### Raw 特征
+
+连续列使用环境配置中已固定的单位尺度。各日先在有效原生像元上等权平均，再在指定时段计算日均序列的均值与总体标准差。类别列表示原生类别 ID 的像元比例。年度列分别取窗口中首次、末次可见的已完成年度记录。全窗口只有一个合法记录时两列取同值。缺测的连续统计或类别组填标准化零值。
+
+| 零起始列 | 含义 |
+|---|---|
+| 0–29 | TAIR、VAPR、PREC、SOLR、SM 各 6 列，依次为 Query 内、前 1–7 天、前 8–90 天的均值和标准差 |
+| 30–36 | Bd、Clay、Ph、SOC、Sand、Silt、clelev 各自的原生像元均值 |
+| 37–40、41–76、77–89 | climatetype 的 4 类、cltveg 的 36 类及 vegetation_type_11 的 13 类，均从类 ID 0 顺序排列 |
+| 90–93 | CH₄ 的首次和末次可见记录，CO₂ 的首次和末次可见记录 |
+| 94–102 | 球面坐标 x/y/z、季节 sin/cos、缩放后的年份、时间支持、纬向宽度、经向宽度 |
+
+### Query-conditioned Autoencoder
+
+每条环境 Query 产生 `Z [B,64]`。Decoder 以 ragged 方式接收 `[N,8]` 相对坐标、时间、原生分辨率和 Query 支持，加上 `[N]` 的变量 ID、来源 ID、所属 Query 索引。共享 MLP 使用 16 维变量嵌入、8 维来源嵌入和 32 维 metadata 投影。输出连续值 `[N]` 和类别变量各自的 logits `[N_j,C_j]`。真实值只进入目标与损失。所有类别、原生像元和时段按有效 mask 处理。
+
+固定训练环境样本估计连续目标的均值和标准差。每个原生静态像元在当前 Query 的同一变量目标中最多出现一次。年度每个可见独立记录重建一次。动态目标按当前、前 1–7、8–30、31–60、61–90 天分层。变化项比较同一原生像元、同一变量在相距 1–7 天或 31–90 天的标准化差分。组内先算每变量 MSE 或分类交叉熵，再等权平均。总损失为 `static + annual + dynamic + 0.25 × change`。每轮用相同的完整全球验证 Query 和固定目标，记录 Normal、Zero、全局固定打乱的 Z 和独立训练的 Metadata-only Decoder。日志包含分变量物理 RMSE 或 Accuracy/CE、支持和时间层指标、latent 协方差谱及天气扰动。
+
+正式训练复用 v3 全球计划和固定验证清单的 64,469 条 Query。沿用原计划对未来日期的入选约束来保持成员，训练只读取当前及历史窗口。TEM Daily 的 10% 采样仅用于下游甲烷回归。
+
+```bash
+conda activate fm
+python -m encoding.train_environmental_autoencoder --epochs 4
+# Resume the same run and extend the total budget if needed.
+python -m encoding.train_environmental_autoencoder --resume --epochs 8
+```
+
+默认目录为 `encoding/runs/environmental_autoencoder_v1/seed-42`。每轮、best 和 last 都有独立 checkpoint 及对应 Encoder 导出。正式下游的 Autoencoder 组读取 `encoder_best.pt`。
+
+### 固定数据、拟合和测试
+
+```bash
+python -m baseline.train prepare
+product=tem_emission
+experiment=raw
+python -m baseline.train cache --experiment "$experiment" --product "$product" --split fit
+python -m baseline.train train --experiment "$experiment" --product "$product"
+python -m baseline.train cache --experiment "$experiment" --product "$product" --split testing
+python -m baseline.train test --experiment "$experiment" --product "$product"
+```
+
+`prepare` 读取现有 `moe/runs/splits-v3`，发布独立的 `baseline/runs/manifests-v1`。选择其他实验时将 `experiment` 改为 `random`、`jepa` 或 `autoencoder`。端到端实验用 `--experiment end_to_end` 直接运行两个 train / test 命令。其他产品值为 `tem_uptake`、`memo_uptake`、`fluxnet`、`chamber`。训练和 Encoder seed 分别用 `--training-seed` 和随机 Encoder 的 `--encoder-seed` 指定。训练以 `train --resume` 恢复当前实验的 last，`test` 校验并使用完整 Validation 选中的 best。汇总时用 `summarize --training-seeds 42 43` 提供预先约定的全部种子，随机 Encoder 可以同时指定 `--encoder-seeds`。
+
+| 产品 | Training | Validation | Testing |
+|---|---:|---:|---:|
+| TEM Daily | 69,422,600（1979–2010） | 8,671,796（2011–2014） | 8,678,166（2015–2018） |
+| TEM Monthly | 25,493,064（1979–2012） | 2,999,184（2013–2016） | 2,999,184（2017–2020） |
+| MeMo Monthly | 2,279,951（1990–2005） | 284,155（2006–2007） | 283,947（2008–2009） |
+| FLUXNET | 23,954 | 7,982 | 7,982 |
+| Chamber | 4,313 | 1,247 | 1,276 |
+
+TEM Daily 的 62,177 个候选来自 Training 年份的合法原生标签。空间 seed 42 均匀无放回选中 6,218 格，三个角色的实际覆盖格集合一致。月产品保留全量位图成员，观测继承 v3 站内角色与重复规则。各产品的五种模型共用该产品最终 Training 的总体均值及标准差，训练在归一化空间计算等权 MSE。测试将误差转换为 mg CH₄ m⁻² day⁻¹，并从完整预测残差计算 RMSE、MAE、Bias 和 R²。冻结特征默认 FP32 推理、FP16 缓存，保留原 Encoder 尺度。端到端路径直接用本步 Encoder 输出。历史环境训练可能覆盖回归留出年份，旧审查也探索了少量模拟留出年份。实验解释为回顾估计。
+
+### Task 6C Raw Feature Embedding Ablation
+
+两个模型只读同一个已有的 103 维 Raw Feature Cache，沿用 Temporal Manifest、Training 标签归一化和全量 Validation 选型。`raw_autoencoder` 先在同一产品的完整 Training 输入上学习 `103 → 128 → 64 → 128 → 103`，再冻结 Validation 选中的 Linear Encoder 输出，用 `64 → 32 → 1` 回归甲烷。重建沿用缓存固定尺度，分别计算逐日气象、静态连续、类别、年度气体和 Query 元数据的 MSE，再对五组等权平均。`raw_deep_mlp` 使用 `103 → 128 → 64 → 32 → 1` 直接以甲烷 MSE 联合训练。两者隐藏层使用 GELU。
+
+```bash
+conda activate fm
+product=fluxnet  # chamber, memo_uptake, tem_uptake, or tem_emission
+python -m baseline.train pretrain-raw --product "$product"
+for experiment in raw_autoencoder raw_deep_mlp; do
+  python -m baseline.train train --experiment "$experiment" --product "$product"
+  python -m baseline.train test --experiment "$experiment" --product "$product"
+done
+```
+
+命令需要相应产品的完整已有 Raw 缓存。重建只读取 Training 和 Validation 的缓存，默认 FP32、最多 100 轮、耐心值 10，可用 `pretrain-raw --epochs` 调整预算。预训练结果位于 `baseline/runs/temporal-v1/raw_autoencoder/<product>/reconstruction/seed-42/`，其中 `best.pt` 保存选中的 Encoder，`reconstruction.json` 保存完整 Validation 的各组误差、Effective Rank 和 64 个协方差特征值。甲烷训练沿用原固定特征配置的 100 轮上限、耐心值 5 和 seed 42，保存每轮 `metrics.jsonl`、`best.pt` 及 `testing.json`。后者含原单位指标、参数数目、Training 与 Validation 耗时。
+
+### 短跑和性能基准
+
+```bash
+python -m encoding.train_environmental_autoencoder --config encoding/configs/environmental_autoencoder_smoke.yaml
+python -m baseline.train --config baseline/configs/temporal_smoke.yaml train --experiment end_to_end --product tem_emission
+benchmark_dir=$(mktemp -d /tmp/methane-benchmark.XXXXXX)
+python -m baseline.benchmark --output "$benchmark_dir" autoencoder --reader-workers 0 4 8
+python -m baseline.benchmark --output "$benchmark_dir" temporal --products tem_emission \
+  --experiments raw random jepa autoencoder end_to_end \
+  --autoencoder-export encoding/runs/environmental_autoencoder_smoke_v1/seed-42/encoder_best.pt
+python -m pytest -q encoding/tests moe/tests baseline/tests
+```
+
+短跑和基准使用独立输出及真实数据面板。基准分别测量固定特征写入、读入和 GPU 计算，保存吞吐、优化步数、显存以及按正式成员数外推的耗时和磁盘预算。正式配置位于 [baseline/configs/temporal.yaml](baseline/configs/temporal.yaml) 和 [encoding/configs/environmental_autoencoder.yaml](encoding/configs/environmental_autoencoder.yaml)。
+
+RTX 5000 Ada 实测使用以下起跑配置。固定特征训练的 reader 基准选用 0 个 worker，验证和测试均为 2,048。端到端训练使用 4 个 worker。固定特征共同比较不同批次的吞吐和相同短程样本预算下的优化更新数，观测用较小批量保留每轮更新数。
+
+| 产品 | 固定特征 Training | 端到端 Training | 端到端 Validation／Testing |
+|---|---:|---:|---:|
+| TEM Daily | 512 | 512 | 256 |
+| TEM Monthly | 1,024 | 256 | 256 |
+| MeMo | 1,024 | 128 | 256 |
+| FLUXNET | 512 | 128 | 256 |
+| Chamber | 256 | 32 | 128 |
+
+8 个 reader 的全球 Autoencoder 面板测得 Training 约 97、含四类对照的 Validation 约 101 Query/s。四轮真实计划共 254,123 个训练 Query 和 257,876 个验证 Query，短面板外推训练加验证约 1.44 小时。基准数据、每组预测耗时和磁盘预算见 [RTX 5000 Ada 性能记录](baseline/runs/performance-v1/rtx5000ada-task6b.json)。这些是本地短面板估计，正式工作量取决于实际 NFS 读入与空间局部性。

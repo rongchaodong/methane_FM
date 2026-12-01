@@ -1,0 +1,30 @@
+# Run from the repository root.
+scope: formal
+environment_config: encoding/configs/environmental_jepa.yaml
+validation_manifest: encoding/model_save/environmental_jepa_global_v3/validation_queries_v3.json
+output_dir: encoding/runs/environmental_autoencoder_v1
+weather_year: 2023
+normalization_queries_per_stratum: 128
+decoder_hidden_dim: 128
+targets: {static_per_variable: 4, dynamic_per_band: 2, change_pairs_per_band: 1, seed: 456}
+loss_weights: {static: 1.0, annual: 1.0, dynamic: 1.0, change: 0.25}
+training:
+  max_epochs: 4
+  early_stopping_patience: 3
+  learning_rate: 0.0003
+  training_seed: 42
+  device: cuda
+  mixed_precision: bf16
+  cpu_threads: 2
+  checkpoint_interval: 500
+  num_workers: 8
+  prefetch_factor: 2
+  persistent_workers: false
+  pin_memory: true
+  batch_sizes: {0.0: 64, 0.05: 64, 0.25: 48, 0.5: 32, 1.0: 16}
+validation:
+  num_workers: 8
+  prefetch_factor: 2
+  persistent_workers: false
+  pin_memory: true
+  batch_sizes: {0.0: 128, 0.05: 128, 0.25: 96, 0.5: 64, 1.0: 32}

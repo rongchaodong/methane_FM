@@ -574,11 +574,11 @@ def stage_manifests(config, sources, stage, past_data, *, resume, replay_sources
     return active, history, replay_names, checks
 
 
-def loader_partitions(snapshots, names=None):
+def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
     """Project frozen records onto the fitting inputs and their split-local metadata."""
     partitions = []
     grids = {}
-    for split in FIT_SPLITS:
+    for split in roles:
         segments = []
         provenance = {"split": split, "flux_unit": FLUX_UNIT, "manifests": [], "products": {}, "data_modes": {}}
         for ref, manifest in snapshots:

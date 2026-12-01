@@ -1,6 +1,6 @@
 # 项目状态
 
-当前入口和数据版本见文末 Task 6A。较早条目记录当时的实现和结果。
+当前 Temporal Baseline 入口与运行结果见 Task 6B 和 Task 6C。较早条目记录当时的实现和结果。
 
 - 已完成 ERA5 Daily 下载与单位转换脚本，属于数据准备的第一步；入口及命令见 README。下载器支持 `--variable` 指定单变量；仅在启动时检查完成状态，并发任务需按年份或变量错开。
 - 关键约定：1979–2025、UTC 逐日，每次请求一个变量的一整年，顺序下载；`tp` 用 Sum，其余用 Mean。保留原始 0.25° 格点；PREC 仅乘 1000，VAPR 保持原 Magnus 公式。
@@ -42,3 +42,18 @@
 - 全球训练成批后打乱 8 批一组的块，四轮原纬度相关约 0.99，打乱后绝对值最高 0.125。CPU FP32 真实面板热页吞吐约 19.47 与 19.25–19.53 条/秒。两种训练默认终端简报并写 `metrics.jsonl`，JEPA 同时记录批及总体方差惩罚、Norm 与协方差谱。
 - MoE Signature FP64 写入 checkpoint v4。旧 v3 模型可加载现存统计量。正式训练校验成员和角色，微调继承模型及归一化，独立观测试验显式启用。TEM 月符号固定按原有有符号土壤汇解释，Chamber 保留重复 Query 和原始有效零，零值的生成谱系仍待确认。
 - Cache v4 用 SQLite 年分片检测缺失、损坏及游标回退。真实 6 条 Query 的 CPU smoke 恢复了单个缺失年份并复用完整分片。真实 CPU JEPA 和 debug MoE 短跑通过。CPU 单线程确定性模式下，全球第 2 至第 3 步恢复后的模型和 optimizer 与连续运行逐位一致。本次主机无可用 CUDA，v3 正式全球 JEPA、全量 Cache 与正式 MoE 尚未运行。
+
+## Task 6B（2026-11-28）
+
+- 新增 `baseline.train` 的独立 prepare / cache / train / test / summarize 入口。原生 Raw 为 103 维。随机、历史 JEPA、Autoencoder 冻结表示和端到端共同使用现有 64 维 Recurrent Encoder。五组回归独立按产品训练，同一产品共用 Training 标签尺度和完整 Validation 选型。
+- `baseline/runs/manifests-v1` 已发布。TEM Daily 从 62,177 个 Training 合法格中固定选 6,218 格，原生索引 SHA-256 为 `816d2fb08d94f60fb861e5f9cc90c580201fbe347e8b0025eadcb0c3689ea3b2`。主清单内容 SHA-256 为 `df44c6c062f2f4460d58e2e2d5f9c1790cbfbc6a3aa6ef4394f43fcaf603ec40`。TEM 月、MeMo 和观测保留全部原有合法标签。
+- 默认历史 JEPA 使用已验证的 E2 权重，在修复后的 v3 统一环境输入上做推理。默认随机 Encoder 保存在 `baseline/runs/random-encoders-v1/seed-42/encoder.pt`。固定特征复用年分片 Cache v4，并按实验、权重、清单及推理和存储精度隔离。
+- Environmental Autoencoder 复用 v3 全球环境计划和 64,469 条固定 Validation Query，只读取 Query 内及历史驱动。共享 Decoder 通过相对 metadata 和 64 维 Z 重建分层采样的静态、年度和逐日变量，附同像元时间差分损失。默认 4 轮，按完整 Validation 选择 best。保存 Encoder 单独导出以及四类验证对照。
+- RTX 5000 Ada BF16 的真实小面板上，Autoencoder 12 轮 Training 重建损失由 3.643 降至 2.113，最低 Validation 损失 6.161。CPU FP32 的第 3 步续跑后，两套模型和 optimizer 与连续更新逐位一致。五组模型完成真实 TEM Daily 短跑，端到端另覆盖其余四个产品。正式全量实验及正式 Autoencoder 全球训练待启动。运行入口见根 README。
+- 固定特征训练采用 0 个 worker，按产品从 batch 256 至 1,024 起步。端到端采用 4 个 worker，按产品从 batch 32 至 512 起步。8 个 reader 的全球 Autoencoder 实际批次基准外推四轮约 1.44 小时。25 组组合的真实面板、短程收敛、分阶段计时与磁盘预算保存在 `baseline/runs/performance-v1/rtx5000ada-task6b.json`。
+
+## Task 6C（2026-11-30）
+
+- `baseline.train pretrain-raw` 通过现有 103 维 Raw 缓存独立拟合各产品的 `103 → 128 → 64 → 128 → 103` Autoencoder。逐日气象、静态连续、类别、年度气体和 Query 元数据各自取 MSE，五组等权。完整 Validation 选中的 `best.pt` 只保存 64 维 Encoder 权重，所用缓存、各组 MSE 和协方差谱见 `reconstruction.json`。
+- `raw_autoencoder` 使用冻结的最佳 Encoder 和原 64 维甲烷回归头。`raw_deep_mlp` 使用 `103 → 128 → 64 → 32 → 1` 联合拟合甲烷。RTX 5000 Ada 上完成 FLUXNET 和 Chamber 的两组新增实验，共用原 Temporal Manifest、Training 标签归一化与 CUDA BF16 回归预算。按已有 Raw MLP、Raw Autoencoder、Raw Deep MLP 的顺序，Testing RMSE 分别为 FLUXNET `85.9862 / 95.5111 / 79.9000`，Chamber `0.86397 / 0.88433 / 0.85868`。重建最佳轮为第 95 和 97 轮，Validation Embedding 的 Effective Rank 分别为 9.35 和 16.65。
+- 14 项 Baseline 测试通过。重建续训与连续训练权重逐位一致，MeMo 的完整 Validation 缓存读取通过。当前 MeMo 已有 Raw 缓存，TEM Daily 与 TEM Monthly 的消融入口需要对应产品已有的完整缓存。运行命令见根 README。

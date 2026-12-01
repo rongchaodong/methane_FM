@@ -15,6 +15,7 @@ from time import perf_counter
 
 import netCDF4
 import numpy as np
+from .validation import weather_perturbations
 import torch
 
 from .dataset import EnvironmentalCollator, EnvironmentalJEPADataset
@@ -177,32 +178,11 @@ def diagnose_dynamics(model, frozen, device, *, year=2020, target_source="era5_d
                             "mse_by_context_duration": {"1day": errors[:width].mean(dim=(0, 2)).tolist(),
                                                         "30day": errors[width:].mean(dim=(0, 2)).tolist()}}
 
-        site, day = sites[0], datetime(year, 7, 1)
-        base, reference = [to_device(collator.collate_contexts([gatherer.gather_sequence(
-            QuerySpec(*site, date, date + timedelta(days=1)))]), device) for date in (day, day.replace(year=year - 1))]
-        base_mask, other_mask = base["dynamic_tokens"], reference["dynamic_tokens"]
-        original = model.online_encoder(base)
-        current = base["metadata"][:, 4] == base["query"][0, 4]
-        other_current = reference["metadata"][:, 4] == reference["query"][0, 4]
-        previous = base_mask & ~current
-        changed = {}
-        controls = ["reordered_history"]
-        if torch.equal(base["daily_dynamic_mask"], reference["daily_dynamic_mask"]):
-            controls += ["different_current_weather", "different_history"]
-        for name in controls:
-            values = base["values"].clone()
-            if name == "different_current_weather":
-                values[base_mask & current] = reference["values"][other_mask & other_current]
-            elif name == "different_history":
-                values[previous] = reference["values"][other_mask & ~other_current]
-            else:
-                values[previous] = values[previous].flip(0)
-            changed[name] = (model.online_encoder({**base, "values": values}) - original).float().square().mean().sqrt().item()
         return {"sites": sites, "dates": [date.date().isoformat() for date in dates], "ablation": scores,
                 "same_site_cross_date_rms": (z[:, :-1] - z[:, 1:]).square().mean().sqrt().item(),
                 "mean_within_site_temporal_variance": z.var(dim=1, unbiased=False).mean().item(),
                 "mean_between_site_variance_of_temporal_means": z.mean(dim=1).var(dim=0, unbiased=False).mean().item(),
-                "controlled_rms_deltas": changed}
+                "controlled_rms_deltas": weather_perturbations(model.online_encoder, gatherer, device, year=year)}
 
 
 def benchmark_updates(frozen, baseline, config, device, repetitions):

@@ -1,0 +1,43 @@
+# Bounded real-data smoke runs using the frozen temporal roles.
+scope: smoke
+environment_config: encoding/configs/environmental_jepa.yaml
+source_manifest_dir: moe/runs/splits-v3
+manifest_dir: baseline/runs/manifests-v1
+output_dir: baseline/runs/temporal-smoke-v1
+cache_dir: baseline/runs/features-smoke-v1
+random_encoder_dir: baseline/runs/random-encoders-smoke-v1
+spatial_sampling_seed: 42
+encoder_seed: 42
+smoke_rows_per_role: 12
+jepa:
+  checkpoint: encoding/model_save/environmental_jepa_global/best.pt
+  expected_best_epoch: 2
+  best_metric: loss
+autoencoder_export: encoding/runs/environmental_autoencoder_smoke_v1/seed-42/encoder_best.pt
+cache:
+  cache_dtype: float16
+  cache_chunk_rows: 32
+  cache_export: {precision: fp32, location_year: true, batch_size: 8, block_rows: 12, num_workers: 0}
+training:
+  max_epochs: 2
+  early_stopping_patience: 0
+  learning_rate: 0.001
+  training_seed: 42
+  checkpoint_interval: 2
+  device: cuda
+  mixed_precision: bf16
+  cpu_threads: 2
+  prefetch_factor: 1
+  pin_memory: true
+frozen:
+  features: online
+  training_batch_size: 6
+  validation_batch_size: 8
+  testing_batch_size: 12
+  num_workers: 0
+end_to_end:
+  training_batch_size: 6
+  validation_batch_size: 8
+  testing_batch_size: 12
+  num_workers: 0
+  gradient_clip: 1.0
