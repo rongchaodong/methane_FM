@@ -9,6 +9,13 @@ from torch.nn import functional as F
 
 
 TARGET_TYPES = ("emission", "uptake")
+RAW_SIGNATURE_GROUPS = {
+    "dynamic_drivers": (0, 30),
+    "continuous_static_drivers": (30, 37),
+    "categorical_static_drivers": (37, 90),
+    "annual_drivers": (90, 94),
+    "query_metadata": (94, 103),
+}
 
 
 class LabelNormalization(nn.Module):
@@ -57,9 +64,27 @@ def _mlp(input_dim, hidden_dims, output_dim, activation, normalization, dropout)
 class SignatureManager(nn.Module):
     statistics = ("weight", "mean", "m2")
 
-    def __init__(self, num_experts, latent_dim, anchor_count, epsilon):
+    def __init__(self, num_experts, latent_dim, anchor_count, epsilon, distance_mode="legacy", groups=None):
         super().__init__()
         self.epsilon = epsilon
+        if distance_mode not in {"legacy", "group_balanced"}:
+            raise ValueError("signature_distance_mode must be legacy or group_balanced")
+        if distance_mode == "group_balanced" and groups is None and latent_dim == 103:
+            groups = RAW_SIGNATURE_GROUPS
+        if distance_mode == "group_balanced" and not groups:
+            raise ValueError("Group-balanced signature distance requires groups for this input dimension")
+        self.distance_mode = distance_mode
+        self.groups = dict(groups or {})
+        covered = []
+        for name, bounds in self.groups.items():
+            if not isinstance(name, str) or len(bounds) != 2 or not all(isinstance(i, int) for i in bounds):
+                raise ValueError("Signature groups require named [start, stop] ranges")
+            start, stop = bounds
+            if not 0 <= start < stop <= latent_dim:
+                raise ValueError("Signature group range is outside the input dimension")
+            covered.extend(range(start, stop))
+        if distance_mode == "group_balanced" and sorted(covered) != list(range(latent_dim)):
+            raise ValueError("Signature groups must partition every input dimension exactly once")
         self.register_buffer("weight", torch.zeros(2, num_experts, dtype=torch.float64))
         self.register_buffer("mean", torch.zeros(2, num_experts, latent_dim, dtype=torch.float64))
         self.register_buffer("m2", torch.zeros_like(self.mean))
@@ -92,12 +117,16 @@ class SignatureManager(nn.Module):
         divisor = torch.where(self.initialized, self.weight, 1)
         return (self.m2 / divisor[..., None]).clamp_min(0)
 
+    def _reduce_distance(self, squared):
+        if self.distance_mode == "legacy":
+            return squared.mean(dim=-1)
+        return torch.stack([squared[..., start:stop].mean(dim=-1)
+                            for start, stop in self.groups.values()], dim=-1).mean(dim=-1)
+
     def distances(self, latent):
-        # Keep small variances and distances in FP32 under autocast.
-        dtype = torch.promote_types(latent.dtype, torch.float32)
-        deviation = latent.to(dtype)[:, None, None, :] - self.mean.to(dtype)
-        distance = (deviation.square() / (self.variance.to(dtype) + self.epsilon)).mean(dim=-1)
-        return distance.masked_fill(~self.initialized, 0)
+        deviation = latent.to(torch.float64)[:, None, None, :] - self.mean
+        distance = self._reduce_distance(deviation.square() / (self.variance + self.epsilon))
+        return distance.masked_fill(~self.initialized, 0).to(torch.float32)
 
     @torch.no_grad()
     def update(self, latent, routing, task_mask, expert_indices=None):
@@ -160,8 +189,8 @@ class SignatureManager(nn.Module):
     def diagnostics(self):
         delta = self.mean[:, :, None, :] - self.mean[:, None, :, :]
         variance = self.variance
-        distance = (delta.square() / ((variance[:, :, None, :] + variance[:, None, :, :]) / 2
-                                      + self.epsilon)).mean(dim=-1)
+        distance = self._reduce_distance(delta.square() / ((variance[:, :, None, :] + variance[:, None, :, :]) / 2
+                                                           + self.epsilon))
         signature_valid = self.initialized[:, :, None] & self.initialized[:, None, :]
         normalized = F.normalize(self.fingerprint, dim=-1, eps=1e-6)
         similarity = normalized @ normalized.transpose(-2, -1)
@@ -214,7 +243,8 @@ class ContinualMethaneMoE(nn.Module):
         shared_hidden_dims=(128, 64), router_hidden_dims=(), activation="gelu",
         normalization="none", dropout=0.0, routing_temperature=1.0,
         signature_guided_routing=True, signature_weight=0.1, signature_epsilon=0.01,
-        signature_anchor_count=64, label_normalization=None,
+        signature_anchor_count=64, signature_distance_mode="legacy", signature_groups=None,
+        label_normalization=None,
     ):
         super().__init__()
         if initial_num_experts < 1 or latent_dim < 1 or signature_epsilon <= 0 or signature_anchor_count < 0:
@@ -228,6 +258,8 @@ class ContinualMethaneMoE(nn.Module):
             "signature_weight": list(signature_weight) if isinstance(signature_weight, (tuple, list))
             else signature_weight,
             "signature_epsilon": signature_epsilon, "signature_anchor_count": signature_anchor_count,
+            "signature_distance_mode": signature_distance_mode,
+            "signature_groups": {name: list(bounds) for name, bounds in (signature_groups or {}).items()} or None,
         }
         self.latent_dim = latent_dim
         self.label_normalization = LabelNormalization(label_normalization)
@@ -245,7 +277,8 @@ class ContinualMethaneMoE(nn.Module):
             latent_dim, initial_num_experts, routing_temperature,
             hidden_dims=router_hidden_dims, **options,
         )
-        self.signatures = SignatureManager(initial_num_experts, latent_dim, signature_anchor_count, signature_epsilon)
+        self.signatures = SignatureManager(initial_num_experts, latent_dim, signature_anchor_count,
+                                           signature_epsilon, signature_distance_mode, signature_groups)
         self.expert_records = [
             {"expert_id": f"expert_{index:04d}", "parent_expert_id": None, "creation_stage": "pretrain",
              "status": "active", "validation": None, "birth_checkpoint": None}
@@ -277,6 +310,32 @@ class ContinualMethaneMoE(nn.Module):
         output = self(latent)
         prediction = self.label_normalization.denormalize(torch.stack([output[task] for task in TARGET_TYPES], dim=-1))
         return dict(zip(TARGET_TYPES, prediction.unbind(dim=-1)))
+
+    @torch.no_grad()
+    def analyze(self, latent, growth_history=None):
+        """Return task-specific routing and additive contributions in physical units."""
+        from .analysis import infer_experts
+
+        output = infer_experts(self, latent)
+        result = {"expert_ids": list(output["expert_ids"]), "expert_parent_ids": list(output["expert_parent_ids"]),
+                  "growth_history": deepcopy(growth_history or [])}
+        for index, task in enumerate(TARGET_TYPES):
+            scale = self.label_normalization.std[index]
+            result[task] = {
+                "dominant_expert_id": output["dominant_expert_id"][:, index].tolist(),
+                "routing_weights": output["routing_weights"][:, index],
+                "router_entropy": output["routing_entropy"][:, index],
+                "normalized_router_entropy": output["normalized_entropy"][:, index],
+                "expert_residual_output": output["residual_physical"][:, index],
+                "expert_weighted_contribution": output["contribution_physical"][:, index],
+                "shared_base_output": output["base_physical"][:, index],
+                "prediction": output["prediction_physical"][:, index],
+                "signature": {key: output["signature"][key][index] for key in ("weight", "mean", "variance")},
+                "response_fingerprint_normalized": self.signatures.fingerprint[index].clone(),
+                "response_fingerprint_physical": self.signatures.fingerprint[index].clone() * scale,
+                "reference_anchors": self.signatures.anchors[index, self.signatures.anchor_mask[index]].clone(),
+            }
+        return result
 
     @torch.no_grad()
     def refresh_fingerprints(self):

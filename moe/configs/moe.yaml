@@ -1,9 +1,7 @@
 # Run from the repository root.
-encoder:
-  checkpoint: encoding/model_save/environmental_jepa_global_v3/encoder_best.pt
-  expected_best_epoch: null
-  best_metric: loss
-  spatial_selection: intersects
+feature:
+  kind: raw
+  environment_config: encoding/configs/environmental_jepa.yaml
 
 data:
   simulation_dir: data/methane_data/simulations
@@ -55,19 +53,20 @@ moe:
   signature_weight: 0.1
   signature_epsilon: 0.01
   signature_anchor_count: 32
+  signature_distance_mode: legacy
 
 training:
   common:
     device: cuda
     training_seed: 42
-    batch_size: 8
+    batch_size: 512
     num_workers: 0
     epochs: 10
     learning_rate: 0.0003
     weight_decay: 0.0001
     optimizer: adamw
     scheduler: plateau
-    mixed_precision: fp16
+    mixed_precision: bf16
     gradient_clip: 1.0
     patience: 3
     min_delta: 0.0
@@ -97,12 +96,26 @@ training:
     source_weights: {TEM: 1.0, MeMo: 1.0}
     validation_interval_steps: 10000
     validation_probe_batches_per_product: 16
+    growth:
+      mode: monitor
+      warmup_steps: 100
+      monitoring_interval_steps: 100
+      plateau_window: 3
+      cooldown_steps: 100
+      min_relative_improvement: null
   finetune:
     sources: [FLUXNET, Chamber]
     source_weights: {FLUXNET: 1.0, Chamber: 1.0}
     # Scope the initial observations before creating the manifest if reserving future data.
     data: {}
     epochs: 5
+    growth:
+      mode: monitor
+      warmup_steps: 100
+      monitoring_interval_steps: 100
+      plateau_window: 3
+      cooldown_steps: 100
+      min_relative_improvement: null
   continual:
     sources: [FLUXNET, Chamber]
     source_weights: {FLUXNET: 1.0, Chamber: 1.0}
@@ -111,19 +124,20 @@ training:
     scheduler: none
     candidate_training: true
     max_experts: 32
-    candidate_epochs: 2
     candidate_steps: 100
     candidate_learning_rate: 0.0001
     growth_validation_sources: [FLUXNET, Chamber]
     growth:
-      # Use validation data to calibrate thresholds. Null enables monitoring only.
-      distance_threshold: null
-      loss_threshold: null
+      mode: monitor
+      warmup_steps: 100
+      monitoring_interval_steps: 100
+      plateau_window: 3
+      cooldown_steps: 100
+      min_relative_improvement: null
       min_samples: 32
-      persistence: 2
       min_validation_samples: 32
       min_replay_samples: 32
-      gain_threshold: 0.0
-      forgetting_weight: 1.0
-      parameter_weight: 0.0
-      max_forgetting: 0.0
+      min_effect_size: null
+      complexity_penalty: null
+      max_historical_degradation: null
+      min_improved_fraction: null

@@ -18,7 +18,7 @@
 - 2026-11-24 Task 2 使用全量 Training 的流式矩。Emission 的 `mean=131.356484, std=324.594291`，Uptake 的 `mean=-0.595501, std=2.062101`。微调与 continual 继承标签尺度，默认分别关闭 Replay、蒸馏、源校准与正则。默认 MSE、两任务权重 1.0、固定温度 1.0。模型选择用固定 Validation 方案下的加权归一化 MSE，完整 epoch 仍报告全部 Validation。
 - TEM 日排放占 96.15% Training 标签。batch size 8 的全量批次中，排放 86,794,659 批，Uptake 3,471,644 批。任务频率维持原序列，训练日志分别记录样本、optimizer 步数和共享梯度。TEM 月氧化的旧符号统计覆盖 1950–2020 全文件，v2 覆盖 1979–2020，已用原文件重算核对。
 - Task 2 增加按年分片的 FP32 / FP16 Embedding Cache 与续写游标，固定 Query 允许跨标签版本复用。checkpoint v2 保存完整拓扑、归一化、有效配置、优化器、RNG 和入口 Teacher。旧 MoE checkpoint 需按当前 schema 起训，已有 JEPA 与 Task 1 清单可复用。
-- 真实 JEPA 小规模验收覆盖 CPU、RTX 5000 Ada、观测微调和候选接纳。Task 1 位图上的 192 条 Training 和 96 条 Validation 小基准测得 CPU 在线约 114、缓存约 1,104 标签/秒，GPU 在线约 117、缓存约 851 标签/秒。基准缓存位于 `/tmp`。CUDA BF16 通过，FP16 在调试数据上跳过 3 次溢出更新。全量缓存的存储与吞吐仍需验证。Growth 阈值待 Task 3 按归一化尺度标定。
+- 真实 JEPA 小规模验收覆盖 CPU、RTX 5000 Ada、观测微调和候选接纳。Task 1 位图上的 192 条 Training 和 96 条 Validation 小基准测得 CPU 在线约 114、缓存约 1,104 标签/秒，GPU 在线约 117、缓存约 851 标签/秒。基准缓存位于 `/tmp`。CUDA BF16 通过，FP16 在调试数据上跳过 3 次溢出更新。全量缓存的存储与吞吐仍需验证。本轮 Task 3 只实现可配置 Growth 门槛，正式数值仍待实验定标。
 
 ## Task 5（2026-11-27）
 
@@ -57,3 +57,21 @@
 - `baseline.train pretrain-raw` 通过现有 103 维 Raw 缓存独立拟合各产品的 `103 → 128 → 64 → 128 → 103` Autoencoder。逐日气象、静态连续、类别、年度气体和 Query 元数据各自取 MSE，五组等权。完整 Validation 选中的 `best.pt` 只保存 64 维 Encoder 权重，所用缓存、各组 MSE 和协方差谱见 `reconstruction.json`。
 - `raw_autoencoder` 使用冻结的最佳 Encoder 和原 64 维甲烷回归头。`raw_deep_mlp` 使用 `103 → 128 → 64 → 32 → 1` 联合拟合甲烷。RTX 5000 Ada 上完成 FLUXNET 和 Chamber 的两组新增实验，共用原 Temporal Manifest、Training 标签归一化与 CUDA BF16 回归预算。按已有 Raw MLP、Raw Autoencoder、Raw Deep MLP 的顺序，Testing RMSE 分别为 FLUXNET `85.9862 / 95.5111 / 79.9000`，Chamber `0.86397 / 0.88433 / 0.85868`。重建最佳轮为第 95 和 97 轮，Validation Embedding 的 Effective Rank 分别为 9.35 和 16.65。
 - 14 项 Baseline 测试通过。重建续训与连续训练权重逐位一致，MeMo 的完整 Validation 缓存读取通过。当前 MeMo 已有 Raw 缓存，TEM Daily 与 TEM Monthly 的消融入口需要对应产品已有的完整缓存。运行命令见根 README。
+
+## Task 2B / Task 3（2026-12-01）
+
+- 本轮执行环境为 Conda `fm`，Python 路径 `/common/home/rd1281/anaconda3/envs/fm/bin/python`，PyTorch `2.14.1+cu126`。默认执行沙箱隔离了 GPU，因而其中的 `torch.cuda.device_count()` 为 0；在同一节点 `hypno.cs.rutgers.edu` 的 GPU 可见执行方式下为 1，设备是 NVIDIA RTX 5000 Ada Generation。此前将沙箱隔离误记为机器无 GPU，现已纠正。
+- MoE 默认改用 baseline 原生 103 维 Raw Feature Provider；冻结 Random、JEPA、Autoencoder 和固定维度自定义缓存可选。特征定义、归一化、维度、权重、驱动与预处理哈希进入 checkpoint v5；不兼容 Provider 拒绝恢复。原 Task 1 全量清单保留。Task 6B 采样清单和既有 Raw Cache 可按产品读取，缓存与清单身份严格核对。旧 JEPA/debug 入口保留。
+- 数学定义仍为按任务的 `b_q(X) + Σ_k π_qk(X) r_qk(X)`：共享预测器和残差专家库、Emission/Uptake 独立 Dense Router、初始 K=4、有符号输出、Training 任务尺度上的 MSE。Router 推理仅使用环境输入和已学习 Signature；Replay、蒸馏默认关闭。Signature 的责任度加权 weight/mean/M2 保持 FP64，默认原逐维距离，新增五组等权的 Raw 距离。Split 的 Router mass、Signature weight/M2 和瞬时预测保持。
+- Normal Training 中可按 optimizer steps 做 warm-up、固定 Training Probe plateau 监测、四候选同成员/步数/样本预算适配，以及逐任务/产品和每个历史 manifest Validation 接纳。Fixed-K Continued 从 Live optimizer 复制动量到独立状态。Fixed-K、monitor-only、evaluate 三模式可在预训练、微调和 continual 阶段使用。Growth checkpoint 保存动态 K、Expert ID/lineage、optimizer、RNG、monitor/history/cooldown。拒绝不更改 Live 模型。Task 4 用 `model.analyze` 读取分任务权重、熵、物理单位贡献、Signature、anchors 和 Response Fingerprint。
+- 当前 Growth 的相对改善、最小效应量、复杂度、遗忘和支持阈值未定标；默认 monitor-only。合成分段响应中，K=1 线性模型的真实同预算候选比较可接纳新增专家，而原响应已足够时拒绝；这只验证机制，不证明真实甲烷响应机制或自主增长有效性。
+- 真实 Chamber Raw Cache 的五模型 CPU FP32 一轮同成员短跑（Training 4,313、Validation 1,247、Testing 1,276，9 updates，batch 512，seed 42）：Raw MLP、Raw Deep、Parameter-matched Dense、Fixed-K MoE、Growing-K monitor-only 的 Validation 归一化 MSE 为 0.806091/0.861039/0.791779/0.804578/0.804578，Testing 为 0.715857/0.777454/0.690021/0.717811/0.717811。Growing-K 未增专家。MoE 初始 109,322 参数，匹配 Dense 为 109,279。103 维最近 Signature 距离 legacy/group-balanced 的中位数为 0.503/0.568。
+- Task 6B 采样模拟清单的 Training 计数为 TEM Daily 69,422,600、TEM Monthly 25,493,064、MeMo 2,279,951；batch 512 原生 shard 计划更新为 136,229/49,810/4,461，权重各为 1.0。未执行长期 Simulation 训练。RTX 5000 Ada 上已完成本轮 Chamber Raw Cache 的 Fixed-K/Growing-K BF16 短跑及完整 Testing：各 4,313 Training/9 updates、1,247 Validation、1,276 Testing；两者 Validation MSE 均为 0.804669、Testing MSE 均为 0.717904，Growing-K monitor-only 仍为 K=4。batch 512/1,024/2,048/4,096 的一轮实测吞吐和 Validation 见 moe/README。
+- 本轮在 GPU 可见的 `fm` 环境运行完整 `encoding/tests moe/tests baseline/tests`：119 passed；真实缓存的 Fixed-K/Growing-K GPU 短跑及 Testing 均通过，结果仅是短程机制验收。
+
+## Task 4 与 Task 3 Growth 真实验收（2026-12-01）
+
+- Conda `fm` 与 RTX 5000 Ada 上完成 Chamber Raw Cache 的 CUDA BF16 实验。两个验收运行各处理 4,313 条 Training、17 次 Live 更新及 1,247 条 Validation。第 2 步在同一 256 条 Validation 上比较四候选，各 3 步、768 条相同 Training 成员。Growing-K 加权归一化 MSE 0.898598，最佳固定对照 0.900739。验收用零复杂度惩罚时接纳 K=4→5，0.021906 惩罚时拒绝。正式阈值待定标。
+- 新增专家的最大梯度范数和参数变化为 0.052979、0.012020。已有专家、Router 分支和 Shared Predictor 在候选内冻结。拒绝时 Live 模型、optimizer、Signature、Expert ID 与 RNG 逐位一致。两个任务的父子路由质量误差最大 `5.96e-8`。接纳现在保存同一步的适配前快照及 birth checkpoint。从 birth 恢复到第 17 步与连续模型和 optimizer 逐位一致。
+- `moe.analysis` 提供统一物理归因、分片地图、两种 Signature、固定锚点与响应指纹、实名驱动敏感性、两种专家移除和 Growth History。地图使用明确的空间与 UTC 窗口支持，时间聚合按有效真实日数。特征缓存按完整 Query 与预处理身份核对。固定 Validation 专家移除采用按产品和任务池化物理指标。
+- 示例目录为 `moe/runs/task4-example`。Raw 地图的 48 格中有 27 格获得有效两个月预测。54 条精确键缓存复读与在线输出一致。MeMo 原生 Query 复用既有缓存并对有效缺键生成所需特征。96 个真实 Anchor 覆盖 22 个区域和四季。真实历史 JEPA 64 维冻结特征与 K=1 地图通过验收。Raw K=4、K=5 的 FP32 CPU/CUDA 最终预测最大差为 `1.53e-5` mg CH₄ m⁻² d⁻¹，CUDA BF16 验证过单批 4,096 条。完整回归 **134 passed**。命令、样例和解释边界见 `moe/README.md`。

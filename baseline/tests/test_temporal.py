@@ -11,7 +11,8 @@ import torch
 
 from baseline.features import RawDrivers, feature_source
 from baseline.manifests import (_daily_selection, _source_mask, digest, load_manifest, partitions)
-from baseline.raw_ablation import RawAutoencoder, fit_raw_autoencoder, group_mse, reconstruction_directory
+from baseline.raw_ablation import (RawAutoencoder, fit_raw_autoencoder, group_mse, parameter_matched_mlp,
+                                   reconstruction_directory)
 from baseline.train import RegressionMetrics, RegressionRun, fit, make_loader, test as evaluate_best
 from encoding.gather import GatheredSequence
 from encoding.model import weights_fingerprint
@@ -19,6 +20,7 @@ from encoding.specs import QuerySpec
 from encoding.tests.test_autoencoder import block, fixture_environment
 from encoding.training import load_config
 from moe.cache import EmbeddingCache
+from moe.compare import _membership_audit, main as compare_main
 from moe.data import SPLITS, ShardBatchSampler
 from moe.simulation import open_grid
 from moe.splits import _label_key
@@ -81,6 +83,28 @@ def test_raw_autoencoder_uses_linear_embeddings_and_equal_group_weights():
     errors.zero_()
     errors[:, 90:94] = 1
     assert group_mse(errors, targets).mean().item() == pytest.approx(0.2)
+
+
+def test_parameter_matched_dense_model_uses_raw_features_and_moe_budget():
+    options = load_config("moe/configs/moe.yaml")["moe"]
+    model, match = parameter_matched_mlp(options)
+    inputs = torch.randn(7, 103, requires_grad=True)
+    output = model(inputs)
+    output.square().mean().backward()
+    assert output.shape == (7,)
+    assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
+    assert sum(parameter.numel() for parameter in model.parameters()) == match["trainable_parameters"]
+    assert abs(match["relative_parameter_difference"]) < .005
+
+
+def test_architecture_comparison_checks_observation_members_and_scope():
+    baseline = load_config("baseline/configs/temporal.yaml")
+    moe = load_config("moe/configs/moe.yaml")
+    audit = _membership_audit(baseline, moe, "chamber")
+    assert audit["counts"] == {"train": 4313, "validation": 1247, "testing": 1276}
+    assert audit["task"] == "uptake" and audit["label_normalization"]["count"] == 4313
+    with pytest.raises(SystemExit):
+        compare_main(["--model", "raw_mlp", "--comparison-scope", "cross_product", "--epochs", "1"])
 
 
 def test_real_raw_ablation_uses_fit_roles_and_frozen_encoder(real_manifest, tmp_path, monkeypatch):

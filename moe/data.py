@@ -608,10 +608,11 @@ def save_embedding_cache(path, entries, encoder_metadata, *, simulation=False, *
 
 class MoECollator:
     def __init__(self, *, gatherer=None, gather_mode="history", cache=None,
-                 simulation_daily_start="1979-01-01"):
+                 simulation_daily_start="1979-01-01", feature_provider=None):
         self.gatherer, self.gather_mode = gatherer, gather_mode
         self.cache = cache
-        self.environmental_collator = EnvironmentalCollator(gatherer.registry) if gatherer else None
+        self.feature_provider = feature_provider
+        self.environmental_collator = EnvironmentalCollator(gatherer.registry) if gatherer and getattr(feature_provider, "kind", None) != "raw" else None
         self.simulation_daily_start = as_datetime(simulation_daily_start)
 
     def gather_context(self, sample):
@@ -673,7 +674,9 @@ class MoECollator:
             if not contexts:
                 return None
             samples = kept
-            batch["environment"] = self.environmental_collator.collate_contexts(contexts)
+            batch["environment"] = (self.feature_provider.extract(contexts)
+                                    if getattr(self.feature_provider, "kind", None) == "raw"
+                                    else self.environmental_collator.collate_contexts(contexts))
         for key in ("query", "source", "product", "site_id", "spatial_support", "temporal_support"):
             batch[key] = [sample[key] for sample in samples]
         batch["target"] = torch.tensor([sample["target"] for sample in samples], dtype=torch.float32)
@@ -683,21 +686,24 @@ class MoECollator:
         return batch
 
 
-def _collator(config, gatherer, encoder_metadata):
+def _collator(config, gatherer, encoder_metadata, feature_provider=None):
     mode = config.get("embedding_mode", "online")
     gather_mode = config.get("gather_mode", "history")
     if gather_mode not in GATHER_MODES:
         raise ValueError(f"Invalid data.gather_mode; expected one of {sorted(GATHER_MODES)}")
     if mode == "online" and gatherer is not None:
         return MoECollator(gatherer=gatherer, gather_mode=gather_mode,
-                           simulation_daily_start=config.get("simulation_daily_start", "1979-01-01"))
-    if mode != "cached" or not config.get("cache_path") or not encoder_metadata:
+                           simulation_daily_start=config.get("simulation_daily_start", "1979-01-01"),
+                           feature_provider=feature_provider)
+    if mode != "cached" or not (config.get("cache_path") or config.get("cache_paths")) or not encoder_metadata:
         raise ValueError(
-            "Online mode requires a JEPA gatherer, and cached mode requires cache_path and encoder provenance."
+            "Online mode requires a feature gatherer; cached mode requires a cache path and feature provenance."
         )
-    from .cache import EmbeddingCache
+    from .cache import EmbeddingCache, ProductFeatureCache
 
-    return MoECollator(cache=EmbeddingCache(config, encoder_metadata))
+    cache = (ProductFeatureCache(config, feature_provider) if config.get("cache_paths")
+             else EmbeddingCache(config, encoder_metadata))
+    return MoECollator(cache=cache, feature_provider=feature_provider)
 
 
 def product_names(sources, *, grid=None):
@@ -764,14 +770,19 @@ def product_inputs(config, names):
 
 
 def build_loaders(config, partitions, *, batch_size, num_workers=0, training_seed=42,
-                  gatherer=None, encoder_metadata=None):
+                  gatherer=None, encoder_metadata=None, feature_provider=None):
     """Build only training and validation loaders from frozen supervision records."""
-    collator = _collator(config, gatherer, encoder_metadata)
+    collator = _collator(config, gatherer, encoder_metadata, feature_provider)
     loaders = []
     for index, (split, (segments, provenance)) in enumerate(zip(SPLITS[:2], partitions, strict=True)):
         if provenance["split"] != split:
             raise ValueError(f"Fitting requires the {split} partition.")
+        cache = getattr(collator, "cache", None)
+        if hasattr(cache, "validate_partition"):
+            cache.validate_partition(provenance)
         dataset = MoEDatasetAdapter(segments, provenance)
+        if cache is not None:
+            dataset.provenance["feature_cache_identity"] = cache.identity
         generator = torch.Generator().manual_seed(training_seed + index)
         common = dict(num_workers=num_workers, collate_fn=collator, generator=generator)
         if dataset.streaming:

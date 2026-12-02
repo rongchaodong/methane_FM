@@ -40,11 +40,11 @@ python -m encoding.train_environmental_jepa --global --epochs 4
 
 ## 甲烷响应专家（Continual MoE）
 
-[moe/](moe/README.md) 用冻结的 Environmental JEPA 和共享专家库估计带符号的 Emission 与 Uptake。输入维度随 Encoder 导出权重确定。两个任务使用独立的 Dense Router 和 Training 归一化，默认在归一化空间计算 MSE。模拟预训练沿用从 1979 年起的全量 TEM / MeMo 标签与固定时间划分。观测用单一微调阶段和站内时间划分，Replay 与蒸馏可分别开启。
+[moe/](moe/README.md) 现默认复用 baseline 的 103 维 Raw Features 和已有 Cache；冻结 Random、JEPA、Autoencoder 与其他固定维度特征也可选。共享预测器加四个初始残差专家，Emission/Uptake 各自使用 Dense Router：`y_q = b_q(X) + Σ_k π_qk(X) r_qk(X)`。通量保留符号，按固定 Training 任务尺度计算 MSE。Router 推理只读取环境特征和已学习的 FP64 Signature。Task 1 全量 Simulation 与 Observation 清单保留，首轮短跑可选择 Task 6B 固定 TEM Daily 10% 空间采样清单。
 
-运行 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data` 核验 v3 模拟清单，初始观测将 `--stage` 改为 `finetune`。微调用 `--checkpoint` 继承 MoE 权重和 Training 归一化，或用 `--from-scratch` 标记独立的仅观测实验。 [MoE 训练、指标及恢复](moe/README.md)
+`growth.mode: fixed|monitor|evaluate` 分别对应固定 K、正常训练并监测、按步数 plateau 触发四模式同预算候选比较。默认 monitor-only，Growth 效应量、复杂度和遗忘阈值尚未正式定标。接受后保存动态专家、Router、Signature、optimizer、RNG 和 parent-child lineage；拒绝不改 Live 模型。`model.analyze(...)` 提供 Task 4 的分任务路由、专家贡献、Signatures 和固定 anchor fingerprints。[详细数学定义、数据与恢复](moe/README.md)
 
-离线 Cache v4 按原生网格和连续时间块读取冻结清单，跨多个推理 batch 共享 Daily Spatial Embedding。结果写入按年分片的 SQLite，重跑构建命令可验证并恢复损坏年份。 [Cache 配置与续跑](moe/README.md#embedding-cache)
+运行 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data` 核验 v3 全量清单；初始观测将 `--stage` 改为 `finetune`。微调用 `--checkpoint` 继承模型和任务尺度，独立观测试验使用 `--from-scratch`。Raw Cache 与 Task 6B 清单按产品严格核对；旧 JEPA 缓存路径仍可使用。[Cache 配置与续跑](moe/README.md#embedding-cache)
 
 ## Task 6B 时序基线
 
@@ -155,3 +155,47 @@ RTX 5000 Ada 实测使用以下起跑配置。固定特征训练的 reader 基�
 | Chamber | 256 | 32 | 128 |
 
 8 个 reader 的全球 Autoencoder 面板测得 Training 约 97、含四类对照的 Validation 约 101 Query/s。四轮真实计划共 254,123 个训练 Query 和 257,876 个验证 Query，短面板外推训练加验证约 1.44 小时。基准数据、每组预测耗时和磁盘预算见 [RTX 5000 Ada 性能记录](baseline/runs/performance-v1/rtx5000ada-task6b.json)。这些是本地短面板估计，正式工作量取决于实际 NFS 读入与空间局部性。
+
+## Task 2B / 3：输入独立的 MoE 与专家增长
+
+首轮默认 Raw 103 维，完整定义在上方 Raw 特征表。`moe.model.ContinualMethaneMoE` 仍使用 `b_q(X)+Σ_k π_qk(X)r_qk(X)`、共享残差专家、Emission/Uptake 独立 Dense Router、K=4、有符号输出与归一化 MSE。Signature 的责任度加权均值、M2、权重保持 FP64；原逐维平均距离仍是默认，另可按 Dynamic、Continuous Static、Categorical Static、Annual、Query Metadata 五组等权距离。特征提供器、列定义、归一化、维度及哈希均进入 checkpoint，跨不兼容 Provider 禁止恢复。已有 JEPA 与 Baseline 权重保持独立。
+
+Growth 在正常训练的 optimizer steps 后用固定 Training Probe 监测 plateau。`fixed`、`monitor`、`evaluate` 三模式可在预训练、微调及 continual 阶段选择；`evaluate` 比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued、Growing-K 四个独立同预算候选。Fixed-K Continued 使用 Live optimizer 动量的独立副本。接纳需配对 Validation 效应量、样本支持、复杂度惩罚和各历史 manifest 的逐任务/产品检查。Replay 与蒸馏默认关闭。当前 plateau、效应量、复杂度及遗忘阈值未定标，默认 monitor-only 不会声称具有科研验证的自主增长能力。Task 4 的 `model.analyze` 返回分任务专家 ID、权重、熵、物理单位 base/residual/贡献、Signature、anchors、fingerprint 与 Growth history，贡献加和等于最终预测。
+
+同成员正式入口使用 [moe.compare](moe/compare.py)，独立产品的五类模型都读取同一 baseline Temporal Manifest；`--product` 可选 `fluxnet`、`chamber`、`memo_uptake`、`tem_uptake`、`tem_emission`。TEM 两产品需先建立对应 Raw Cache。跨产品 MoE 应单独报告，不能与单产品 baseline 的不同监督预算混作公平对照。以下两条是 Fixed-K 和 Growing-K 的可执行正式命令，后一条当前只监测；要评估新专家，先在独立配置中定标阈值，再添加 `--moe-config <校准配置> --growth-mode evaluate`。
+
+```bash
+python -m moe.compare --model fixed_k_moe --comparison-scope independent_product \
+  --product chamber --stage finetune --epochs 100 --batch-size 512 \
+  --output-dir moe/runs/task3/chamber-fixed --execute
+python -m moe.compare --model growing_k_moe --comparison-scope independent_product \
+  --product chamber --stage finetune --epochs 100 --batch-size 512 \
+  --output-dir moe/runs/task3/chamber-growing --execute
+python -m moe.compare --model fixed_k_moe --comparison-scope independent_product \
+  --product chamber --stage finetune --epochs 100 --batch-size 512 \
+  --output-dir moe/runs/task3/chamber-fixed --test
+```
+
+将 `--model` 换成 `raw_mlp`、`raw_deep_mlp`、`parameter_matched_mlp`，为每组指定独立 `--output-dir`，即可按相同训练预算执行三组 Dense 对照。独立 MoE Testing 也可运行 `python -m moe.evaluate --config moe/configs/moe.yaml --checkpoint <run>/best.pt`。Task 1 全量 MoE 入口仍为 `python -m moe.train --config moe/configs/moe.yaml --stage pretrain`，本次未执行长期 Simulation 训练。
+
+真实 Chamber Raw Cache 的 CPU FP32 一轮短跑：五组均为 Training 4,313、Validation 1,247、Testing 1,276、9 次更新，seed 42、batch 512、AdamW `3e-4`、任务和来源 Loss 权重 1.0。
+
+| 模型 | 参数 | Validation 归一化 MSE | Testing 归一化 MSE |
+| --- | ---: | ---: | ---: |
+| Raw MLP | 3,361 | 0.806091 | 0.715857 |
+| Raw Deep MLP | 23,681 | 0.861039 | 0.777454 |
+| Parameter-matched Dense MLP | 109,279 | 0.791779 | 0.690021 |
+| Fixed-K MoE | 109,322 | 0.804578 | 0.717811 |
+| Growing-K monitor-only | 109,322 | 0.804578 | 0.717811 |
+
+Growing-K 未触发增长，K 仍为 4。另在 Conda `fm`、RTX 5000 Ada 上完成同一 Chamber Cache 的 Fixed-K/Growing-K BF16 短跑与完整 Testing：两者 Validation MSE 均为 **0.804669**，Testing MSE 均为 **0.717904**，各 9 次更新。真实 Cache 的 GPU batch 512/1,024/2,048/4,096 吞吐、CPU 基准及 103 维 Signature 尺度见 [MoE 详细记录](moe/README.md#本轮真实短跑与性能)。这些短跑不足以判断 MoE 或增长的科研有效性。
+
+本轮新增 [moe/growth_run.py](moe/growth_run.py)、[moe/compare.py](moe/compare.py)、[moe/evaluate.py](moe/evaluate.py)、[moe/tests/test_feature_analysis.py](moe/tests/test_feature_analysis.py)、[moe/tests/test_growth_run.py](moe/tests/test_growth_run.py)；修改 [moe/model.py](moe/model.py)、[moe/growth.py](moe/growth.py)、[moe/checkpoint.py](moe/checkpoint.py)、[moe/encoder.py](moe/encoder.py)、[moe/data.py](moe/data.py)、[moe/cache.py](moe/cache.py)、[moe/splits.py](moe/splits.py)、[moe/training.py](moe/training.py)、[moe/configs/moe.yaml](moe/configs/moe.yaml)、[baseline/train.py](baseline/train.py)、[baseline/raw_ablation.py](baseline/raw_ablation.py)、[baseline/benchmark.py](baseline/benchmark.py)、[baseline/configs/temporal.yaml](baseline/configs/temporal.yaml) 及相关原有测试。GPU 可见的 `fm` 环境执行 `encoding/tests moe/tests baseline/tests` 共 **119 passed**；完整测试命令见 [MoE 测试](moe/README.md#测试)。
+
+## Task 4 专家可视化、归因与增长诊断
+
+`python -m moe.analysis` 使用已有 Fixed-K 或 Growing-K checkpoint 运行推理、地图、Signature、Reference Anchor、Fingerprint、环境驱动敏感性、Validation Ablation 和 Growth History。输入默认沿用 Raw Feature Provider，支持冻结 Encoder。空间结果按纬带写 NetCDF，逐窗口推理后按实际日数聚合。任务的物理预测为共享 base `μ_q + σ_q b_q` 加上各专家贡献 `σ_q π_qk r_qk`。[分析命令、定义和输出说明](moe/README.md#task-4-专家分析)
+
+在 Conda `fm` 与 RTX 5000 Ada 上，以真实 Chamber Raw Cache 验证了同预算四候选、Growth 接纳与拒绝、K=5 继续训练和中途恢复。两条路径使用独立验收配置，正式增长门槛、复杂度惩罚与最小效应量待定标。GPU 完整回归共 **134 passed**。[真实 Growth 验收](moe/README.md#真实-chamber-growth-验收)
+
+真实 0.5° 小面板、Chamber Signature、Fingerprint、Ablation 及 Growth History 样例保存在 `moe/runs/task4-example`。[主导专家地图](moe/runs/task4-example/maps/uptake_dominant.png) · [Fingerprint](moe/runs/task4-example/fingerprint/fingerprints.npz) · [Ablation](moe/runs/task4-example/ablation/expert_ablation.csv) · [Growth History](moe/runs/task4-example/history-accepted/growth_history.json)

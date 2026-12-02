@@ -23,8 +23,8 @@ from encoding.training import TrainingLog, check_run_directory, directory_lock, 
 from .cache import INFERENCE_DTYPES, STORAGE_DTYPES, build_embedding_cache
 from .checkpoint import load_checkpoint, restore_encoder, restore_model, restore_rng, save_checkpoint
 from .data import ADAPTERS, FLUX_UNIT, GATHER_MODES, GRID_PRODUCTS, _site_key, build_loaders, product_names
-from .encoder import ENCODER_OPTIONS, load_environmental_encoder
-from .growth import CandidateTrainer, GrowthManager
+from .encoder import ENCODER_OPTIONS, load_environmental_encoder, load_feature_provider
+from .growth import GrowthManager
 from .model import (
     TARGET_TYPES,
     ContinualMethaneMoE,
@@ -44,9 +44,10 @@ def _device_and_amp(options):
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     amp = options["mixed_precision"]
-    if amp not in (False, True, "fp32", "fp16", "bf16"):
+    if amp not in (False, True, "fp32", "fp16", "bf16", "float16", "bfloat16"):
         raise ValueError("mixed_precision must be false, true, fp32, fp16, or bf16")
-    amp_dtype = {True: torch.float16, "fp16": torch.float16, "bf16": torch.bfloat16}.get(amp)
+    amp_dtype = {True: torch.float16, "fp16": torch.float16, "float16": torch.float16,
+                 "bf16": torch.bfloat16, "bfloat16": torch.bfloat16}.get(amp)
     return device, amp_dtype
 
 
@@ -113,6 +114,7 @@ class EpochMetrics:
         self.objectives = Counter()
         self.batch_tasks = Counter()
         self.optimizer_batch_tasks = Counter()
+        self.optimizer_batch_products = Counter()
         self.replay_samples = Counter()
         self.gradients = Counter()
         self.gradient_counts = Counter()
@@ -147,6 +149,7 @@ class EpochMetrics:
         products = batch.get("product", sources)
         sites = batch.get("site_id", [None] * len(terms))
         present = set()
+        present_products = set()
         for row, task, source, product, site in zip(terms, types, sources, products, sites):
             if not row[0]:
                 continue
@@ -155,6 +158,7 @@ class EpochMetrics:
             self.groups["source", source, name] += row
             self.groups["product", product] += row
             present.add(name)
+            present_products.add(product)
             if self.site_metrics and site is not None and product not in GRID_PRODUCTS:
                 self.sites[source, name, product, _site_key(site)] += row[:6]
         if len(present) > 1:
@@ -162,6 +166,7 @@ class EpochMetrics:
         self.batch_tasks.update(present)
         if updated:
             self.optimizer_batch_tasks.update(present)
+            self.optimizer_batch_products.update(present_products)
 
         routing = output["routing"].detach().double()
         mask = task_mask(batch, routing.device).ne(0)
@@ -169,6 +174,14 @@ class EpochMetrics:
         winners = F.one_hot(routing.argmax(dim=-1), num_classes=routing.shape[-1])
         route_totals = torch.cat((routing, winners, entropy[..., None], torch.ones_like(mask)[..., None]), dim=-1)
         summary = route_totals.masked_fill(~mask[..., None], 0).sum(dim=0).cpu()
+        if self.routing is not None and self.routing.shape[-1] != summary.shape[-1]:
+            old_count = (self.routing.shape[-1] - 2) // 2
+            new_count = routing.shape[-1]
+            expanded = torch.zeros_like(summary)
+            expanded[:, :old_count] = self.routing[:, :old_count]
+            expanded[:, new_count:new_count + old_count] = self.routing[:, old_count:2 * old_count]
+            expanded[:, -2:] = self.routing[:, -2:]
+            self.routing = expanded
         self.routing = summary if self.routing is None else self.routing + summary
 
         names, values = zip(*{"objective": objective, **auxiliary}.items())
@@ -242,6 +255,9 @@ class EpochMetrics:
                     result["effective_experts"][task] = math.exp(entropy)
         result.update(batches=self.batches, batches_by_task=dict(self.batch_tasks), optimizer_steps=self.optimizer_steps,
                       optimizer_steps_by_task=dict(self.optimizer_batch_tasks),
+                      optimizer_steps_by_product=dict(self.optimizer_batch_products),
+                      loss_weights={"task": dict(self.criterion.task_weights),
+                                    "source": dict(self.criterion.source_weights)},
                       skipped_nonfinite_gradients=self.skipped_nonfinite_gradients, seconds=self.seconds)
         if self.objective_steps:
             result.update({name: value / self.objective_steps for name, value in self.objectives.items()})
@@ -300,6 +316,8 @@ def _forward(model, encoder, batch, device, amp_dtype, *, response_supervision=F
     else:
         environment = batch["environment"]
         if response_supervision:
+            if not isinstance(environment, dict):
+                raise ValueError("Physical response supervision requires differentiable native driver inputs")
             environment = {**environment, "values": environment["values"].detach().requires_grad_(True)}
             batch = {**batch, "environment": environment}
         attention = (torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
@@ -516,7 +534,7 @@ def run_epoch(
                     stats.skipped_nonfinite_gradients += 1
                 if updated:
                     stats.optimizer_steps += 1
-                    selected = [candidate.index] if candidate else None
+                    selected = [candidate.index] if candidate is not None and candidate.index is not None else None
                     for prediction, labels in [(output, batch), *replay_outputs]:
                         model.signatures.update(prediction["latent"], prediction["routing"],
                                                 task_mask(labels, device), expert_indices=selected)
@@ -752,10 +770,11 @@ def _fit(
         if "completed_train_pass" not in progress:
             count = min(options.get("anchor_count", 0), model.signatures.anchors.shape[1])
             anchors = (AnchorReservoir(count, seed, train.dataset.provenance, encoder.provenance)
-                       if count > 0 and epoch == 0 and stage == "pretrain" else None)
+                       if count > 0 and epoch == 0 and not bool(model.signatures.anchor_mask.any()) else None)
             progress["completed_train_pass"] = scan(train, "train", epoch, anchors=anchors)
             if anchors is not None:
                 anchors.apply(model)
+                model.refresh_fingerprints()
             progress.pop("data_scan", None)
             persist(output / "last.pt")
         train_metrics = progress["completed_train_pass"]
@@ -795,237 +814,11 @@ def _fit(
     return progress.get("best_checkpoint"), progress
 
 
-def _matching_window(pairs):
-    predictions, batches = zip(*pairs)
-    output = {key: torch.cat([prediction[key] for prediction in predictions]) for key in predictions[0]}
-    batch = {key: torch.cat([part[key] for part in batches])
-             for key in ("target", "target_type", "sample_weight", "quality_mask")}
-    batch["source"] = [source for part in batches for source in part["source"]]
-    return output, batch
-
-
-def _continual(
-    model, encoder, criterion, loaders, replay, held_out, config, options,
-    resume, previous, teacher, device, amp_dtype, output, history, provenance, cohort, log,
-):
-    growth = GrowthManager(max_experts=options["max_experts"], **options["growth"])
-    candidate_training = options["candidate_training"]
-    criterion.requires_grad_(False).eval()
-    train, validation = loaders
-    growth_optimizer = _optimizer(model, criterion, options)
-    progress = {"epoch": 0, "batch": 0, "monitor": {}, "optimizer_steps": 0, "best_score": None}
-    inherited = resume or previous
-    if inherited:
-        growth.load_state_dict(inherited["growth"])
-        if inherited["effective_config"]["training"]["optimizer"] != options["optimizer"]:
-            raise ValueError("Continual initialization requires the inherited optimizer kind")
-        group_options = [{key: value for key, value in group.items() if key != "params"}
-                         for group in growth_optimizer.param_groups]
-        growth_optimizer.load_state_dict(inherited["optimizer"])
-        if previous:
-            for group, requested in zip(growth_optimizer.param_groups, group_options):
-                group.update(requested)
-    if resume:
-        progress.update(resume["progress"])
-        restore_rng(resume["rng"], device)
-    else:
-        growth.streak = 0
-    progress.update(history=history, data_provenance=provenance)
-
-    def persist(path):
-        save_checkpoint(path, model, encoder, config, stage="continual", criterion=criterion,
-                        optimizer=growth_optimizer, progress=_checkpoint_progress(progress), growth=growth,
-                        teacher=_teacher_state(teacher))
-
-    epochs = options["epochs"]
-    candidate_epochs = options["candidate_epochs"]
-    candidate_steps = options["candidate_steps"]
-    seed = options["training_seed"]
-    probe = _validation_probe(validation, options["batch_size"], options["validation_probe_batches_per_product"])
-
-    def save_best(metrics, record=None):
-        seconds = 0.0
-        if probe is not None:
-            metrics = run_epoch(model, encoder, criterion, probe, device, amp_dtype, require_samples=False)
-            seconds = metrics["seconds"]
-        score = _validation_score(metrics, options)
-        if score is not None and not math.isfinite(score):
-            raise FloatingPointError("Validation model-selection score is not finite")
-        improved = score is not None and (progress["best_score"] is None or score < progress["best_score"])
-        if record is not None:
-            record["best_checkpoint"] = improved
-        if improved:
-            progress.update(best_score=score, best_checkpoint=str((output / "best.pt").resolve()))
-            persist(output / "best.pt")
-            return True, seconds
-        return False, seconds
-
-    # Candidate shuffling is independent of the live model's matching scan.
-    candidate_loader = DataLoader(
-        train.dataset, batch_size=train.batch_size, num_workers=train.num_workers,
-        collate_fn=train.collate_fn, shuffle=bool(len(train.dataset)), generator=torch.Generator(),
-    )
-    for epoch in range(progress["epoch"], epochs):
-        started = perf_counter()
-        if not progress["batch"]:
-            seed_everything(seed + epoch)
-        skip = progress["batch"]
-        stats = progress["monitor"] or {"batches": 0, "valid_samples": 0, "ready": 0, "triggered": 0}
-        train_seconds = stats.get("seconds", 0.0)
-        validation_seconds = stats.get("validation_seconds", 0.0)
-        progress["monitor"] = stats
-        matching, matching_count = [], 0
-        for batch_index, raw_batch in enumerate(_pass_batches(train, seed + epoch, skip), start=skip + 1):
-            log.progress("matching", epoch + 1, epochs, batch_index, len(train))
-            progress["batch"] = batch_index
-            if not _usable(raw_batch):
-                continue
-            batch = to_device(raw_batch, device)
-            model.eval()
-            with torch.no_grad():
-                prediction, _ = _forward(model, encoder, batch, device, amp_dtype)
-            count = int(supervision(batch)[-1].sum())
-            stats["batches"] += 1
-            stats["valid_samples"] += count
-            # Keep only the outputs and labels required for expert matching.
-            matching.append((
-                {key: prediction[key] for key in ("base", "expert_outputs", "latent", *TARGET_TYPES)},
-                {key: batch[key] for key in ("target", "target_type", "sample_weight", "quality_mask", "source")},
-            ))
-            matching_count += count
-            if matching_count < growth.min_samples:
-                continue
-            match_output, match_batch = _matching_window(matching)
-            matching, matching_count = [], 0
-            proposal = growth.observe(model, match_output, match_batch, criterion)
-            stats["last_match"] = proposal
-            stats["ready"] += int(proposal.get("ready", False))
-            stats["triggered"] += int(proposal.get("triggered", False))
-            if not (proposal.get("triggered", False) and candidate_training):
-                if proposal.get("triggered", False):
-                    growth.streak = 0
-                continue
-            new_old = run_epoch(model, encoder, criterion, validation, device, amp_dtype, require_samples=False)
-            replay_old = (run_epoch(model, encoder, criterion, held_out, device, amp_dtype, require_samples=False)
-                          if held_out is not None else {"samples": 0, "data_loss": None})
-            validation_seconds += new_old["seconds"] + replay_old.get("seconds", 0.0)
-            enough = (new_old["samples"] >= growth.min_validation_samples
-                      and replay_old["samples"] >= growth.min_replay_samples)
-            candidate = None
-            new_candidate = replay_candidate = {"data_loss": None}
-            validation_birth = None
-            candidate_training_metrics = []
-            if enough:
-                candidate = CandidateTrainer(model, proposal["parent"], expert_id=proposal["candidate_id"])
-                candidate_opts = {**options, "learning_rate": options["candidate_learning_rate"]}
-                candidate_optimizer = _optimizer(candidate.model, criterion, candidate_opts)
-                candidate_scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
-                candidate_updates = 0
-                for candidate_epoch in range(candidate_epochs):
-                    candidate_seed = seed + epoch + batch_index + candidate_epoch
-                    seed_everything(candidate_seed)
-                    batches = _pass_batches(candidate_loader, candidate_seed)
-
-                    def log_step(metrics, updated):
-                        log.progress("candidate", epoch + 1, epochs, metrics.batches, len(candidate_loader))
-                        step = progress["optimizer_steps"] + candidate_updates + metrics.optimizer_steps
-                        interval = options["log_interval_steps"]
-                        if updated and interval and step % interval == 0:
-                            log.record({"stage": "continual", "event": "candidate_optimizer_progress",
-                                                "epoch": epoch + 1, "batch": batch_index, "optimizer_steps": step,
-                                                "candidate": proposal["candidate_id"],
-                                                "temperature": float(candidate.model.router.temperature),
-                                                "train": metrics.result(candidate.model.num_experts)})
-
-                    metrics = run_epoch(candidate.model, encoder, criterion, batches, device, amp_dtype,
-                                        optimizer=candidate_optimizer, scaler=candidate_scaler, options=candidate_opts,
-                                        replay_loaders=replay, replay_seed=candidate_seed, step_offset=candidate_updates,
-                                        teacher=teacher, candidate=candidate, max_steps=candidate_steps, on_step=log_step,
-                                        on_warning=log.failure)
-                    candidate_training_metrics.append(metrics)
-                    candidate_updates += metrics["optimizer_steps"]
-                progress["optimizer_steps"] += candidate_updates
-                if candidate_updates:
-                    # Evaluate both models at the live router temperature after any adaptation schedule.
-                    candidate.model.router.set_temperature(float(model.router.temperature))
-                    new_candidate = run_epoch(candidate.model, encoder, criterion, validation, device, amp_dtype)
-                    replay_candidate = run_epoch(candidate.model, encoder, criterion, held_out, device, amp_dtype)
-                    validation_seconds += new_candidate["seconds"] + replay_candidate["seconds"]
-                    validation_birth = output / f"birth-{proposal['candidate_id']}.pt"
-            updated, event = growth.decide(
-                model, candidate, new_old_loss=new_old["data_loss"],
-                new_candidate_loss=new_candidate["data_loss"], replay_old_loss=replay_old["data_loss"],
-                replay_candidate_loss=replay_candidate["data_loss"], new_count=new_old["samples"],
-                replay_count=replay_old["samples"], birth_checkpoint=str(validation_birth) if validation_birth else None,
-                proposal=proposal,
-            )
-            if updated is not model:
-                old_parameters = dict(model.named_parameters())
-                next_optimizer = _optimizer(updated, criterion, options)
-                for name, parameter in updated.named_parameters():
-                    if parameter in candidate_optimizer.state:
-                        next_optimizer.state[parameter] = candidate_optimizer.state[parameter]
-                    elif name in old_parameters and old_parameters[name] in growth_optimizer.state:
-                        next_optimizer.state[parameter] = growth_optimizer.state[old_parameters[name]]
-                model, growth_optimizer = updated, next_optimizer
-            record = {"event": "growth", "stage": "continual", "cohort": cohort, "epoch": epoch + 1,
-                      "batch": batch_index, "proposal": proposal, "growth": event,
-                      "optimizer_steps": progress["optimizer_steps"], "candidate_train": candidate_training_metrics,
-                      "validation": {"old": new_old, "candidate": new_candidate},
-                      "replay_validation": {"old": replay_old, "candidate": replay_candidate},
-                      "expert_count": model.num_experts, "signatures": _diagnostics(model)}
-            history.append(record)
-            if event["status"] == "accepted":
-                persist(validation_birth)
-                _, seconds = save_best(new_candidate)
-                validation_seconds += seconds
-            stats.update(seconds=train_seconds + perf_counter() - started,
-                         validation_seconds=validation_seconds)
-            persist(output / "last.pt")
-            _export_metrics(output, history)
-            log.record(record)
-
-        if matching:
-            stats["incomplete_match"] = growth.observe(model, *_matching_window(matching), criterion)
-        if not stats["valid_samples"]:
-            stats["status"] = "pending_insufficient_data"
-        training_time = max(0.0, train_seconds + perf_counter() - started - validation_seconds)
-        validation_metrics = run_epoch(model, encoder, criterion, validation, device, amp_dtype, require_samples=False,
-                                       on_step=lambda stats, _: log.progress("validation", epoch + 1, epochs,
-                                                                             stats.batches, len(validation)))
-        progress.update(epoch=epoch + 1, batch=0, monitor={})
-        updates = [metrics for row in history if row.get("cohort") == cohort and row.get("epoch") == epoch + 1
-                   for metrics in row.get("candidate_train", []) if metrics.get("samples")]
-        train_metrics = {"seconds": training_time}
-        if updates:
-            train_metrics["objective"] = (sum(part["objective"] * part["batches"] for part in updates)
-                                          / sum(part["batches"] for part in updates))
-            by_task = train_metrics["by_task"] = {}
-            for task in TARGET_TYPES:
-                task_rows = [part["by_task"][task] for part in updates if task in part["by_task"]]
-                if task_rows:
-                    by_task[task] = {"normalized_loss": sum(row["normalized_loss"] * row["samples"] for row in task_rows)
-                                     / sum(row["samples"] for row in task_rows)}
-        record = {"event": "epoch", "stage": "continual", "epoch": epoch + 1, "epochs": epochs,
-                  "cohort": cohort, "monitor": stats, "train": train_metrics, "train_scope": "candidate_passes",
-                  "validation": validation_metrics, "learning_rates": [group["lr"] for group in growth_optimizer.param_groups],
-                  "optimizer_steps": progress["optimizer_steps"], "temperature": float(model.router.temperature),
-                  "expert_count": model.num_experts, "signatures": _diagnostics(model)}
-        history.append(record)
-        _, seconds = save_best(validation_metrics, record)
-        validation_metrics["seconds"] += validation_seconds + seconds
-        persist(output / "last.pt")
-        _export_metrics(output, history)
-        log.record(record)
-        _epoch_summary(log, record, epochs)
-    return {"checkpoint": str(output / "last.pt"), "best_checkpoint": progress.get("best_checkpoint"),
-            "experts": model.num_experts, "history": history}
-
-
 def _stage_loaders(data, partitions, options, encoder, gatherer):
     return build_loaders(data, partitions, batch_size=options.get("batch_size", 16),
                          num_workers=options.get("num_workers", 0), training_seed=options["training_seed"],
-                         gatherer=gatherer, encoder_metadata=encoder.provenance)
+                         gatherer=gatherer, encoder_metadata=encoder.provenance,
+                         feature_provider=encoder if getattr(encoder, "kind", None) else None)
 
 
 STAGE_SOURCES = {"pretrain": ["TEM", "MeMo"], "finetune": ["FLUXNET", "Chamber"],
@@ -1040,16 +833,20 @@ TRAINING_DEFAULTS = {
     "output_dir": "moe/runs", "temperature_schedule": {"kind": "fixed"}, "validation_weighting": "sample_equal",
     "validation_interval_steps": 0, "validation_probe_batches_per_product": 0, "checkpoint_interval_steps": 10000,
     "log_interval_steps": 0, "gradient_diagnostic_interval_steps": 1000, "task_gradient_cosine": False,
-    "replay": {}, "distillation_weight": 0.0,
+    "replay": {}, "distillation_weight": 0.0, "products": None,
+    "growth": {"mode": "fixed"}, "candidate_training": True, "max_experts": 32,
+    "candidate_steps": 100, "candidate_max_batches": None, "candidate_learning_rate": 0.0001,
+    "training_probe_batches_per_product": 4, "growth_validation_probe_batches_per_product": 16,
+    "historical_probe_batches_per_product": 4, "max_growth_evaluations": 4,
 }
 CONTINUAL_DEFAULTS = {
-    "candidate_training": True, "max_experts": 32, "candidate_epochs": 2, "candidate_steps": 100,
-    "candidate_learning_rate": 0.0001, "growth_validation_sources": ["FLUXNET", "Chamber"], "growth_validation_data": {},
-    "growth": {},
+    "growth_validation_sources": ["FLUXNET", "Chamber"],
+    "growth_validation_data": {},
 }
 DATA_DEFAULTS = {
     "simulation_dir": "data/methane_data/simulations", "observations_dir": "data/methane_data/observations",
-    "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_dtype": "float32",
+    "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_paths": None,
+    "baseline_manifest_dir": None, "cache_dtype": "float32",
     "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": DEFAULT_SPLIT_DIR,
     "simulation_mode": "full", "simulation_split_mode": "temporal", "simulation_spatial_block_degrees": 5,
     "simulation_date_range": ["1979-01-01", "9999-01-01"], "simulation_tile_mib": 16,
@@ -1058,7 +855,7 @@ DATA_DEFAULTS = {
     "observation_date_range": ["1980-01-01", "2026-01-01"], "observation_site_ids": None,
     "observation_cohort": None, "adapters": {},
 }
-CACHE_OPTIONS = {"embedding_mode", "cache_path", "cache_dtype", "cache_export"}
+CACHE_OPTIONS = {"embedding_mode", "cache_path", "cache_paths", "baseline_manifest_dir", "cache_dtype", "cache_export"}
 
 
 def _check_keys(mapping, allowed, section):
@@ -1089,12 +886,16 @@ def _check_cache_options(data):
              *export.get("batch_sizes", {}).values(), *export.get("block_rows_by_product", {}).values()]
     if min(sizes) < 1 or export.get("num_workers", 0) < 0:
         raise ValueError("Cache export requires positive block and batch sizes and nonnegative workers")
-    if data["embedding_mode"] == "cached" and not data["cache_path"]:
-        raise ValueError("Cached mode requires data.cache_path")
+    if data["embedding_mode"] == "cached" and not (data["cache_path"] or data["cache_paths"]):
+        raise ValueError("Cached mode requires data.cache_path or data.cache_paths")
+    if data["cache_path"] and data["cache_paths"]:
+        raise ValueError("Use one cache_path or cache_paths mapping")
+    if data["cache_paths"] and (not isinstance(data["cache_paths"], dict) or not data["baseline_manifest_dir"]):
+        raise ValueError("cache_paths requires a product mapping and baseline_manifest_dir")
 
 
 def _settings(config, stage):
-    _check_keys(config, {"encoder", "data", "moe", "training"}, "MoE")
+    _check_keys(config, {"encoder", "feature", "data", "moe", "training"}, "MoE")
     encoder = config.get("encoder", {})
     _check_keys(encoder, ENCODER_OPTIONS, "encoder")
     model = config.get("moe", {})
@@ -1112,6 +913,14 @@ def _settings(config, stage):
     _check_cache_options(data)
     options = {**TRAINING_DEFAULTS, "sources": STAGE_SOURCES[stage], **common, **overrides}
     options.pop("data", None)
+    available_products = product_names(options["sources"], grid=stage == "pretrain")
+    if options["products"] is not None:
+        if (not isinstance(options["products"], list) or not options["products"]
+                or set(options["products"]) - set(available_products)
+                or len(options["products"]) != len(set(options["products"]))):
+            raise ValueError("training products must be a nonempty subset of the stage sources")
+    else:
+        options["products"] = available_products
     for key in ("source_weights", "task_weights"):
         defaults = ({adapter["source"]: 1.0 for adapter in ADAPTERS.values()} if key == "source_weights"
                     else dict.fromkeys(TARGET_TYPES, 1.0))
@@ -1132,6 +941,17 @@ def _settings(config, stage):
                 "gradient_diagnostic_interval_steps", "num_workers", "training_seed", "anchor_count", "patience"):
         if not isinstance(options[key], int) or options[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
+    for key in ("max_experts", "candidate_steps", "training_probe_batches_per_product",
+                "growth_validation_probe_batches_per_product", "historical_probe_batches_per_product",
+                "max_growth_evaluations"):
+        if not isinstance(options[key], int) or options[key] < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    if options["candidate_max_batches"] is not None and (
+        not isinstance(options["candidate_max_batches"], int) or options["candidate_max_batches"] < options["candidate_steps"]
+    ):
+        raise ValueError("candidate_max_batches must allow at least candidate_steps batches")
+    if not math.isfinite(options["candidate_learning_rate"]) or options["candidate_learning_rate"] <= 0:
+        raise ValueError("candidate_learning_rate must be finite and positive")
     for key in ("distillation_weight", "physical_response_weight", "balance_weight", "sign_weight", "expert_weight",
                 "gradient_clip", "min_delta"):
         if not math.isfinite(options[key]) or options[key] < 0:
@@ -1167,17 +987,17 @@ def _settings(config, stage):
             raise ValueError(f"Replay {group} weight must be finite and nonnegative")
         product_names(pool["sources"], grid=group == "simulation")
         options["replay"][group] = pool
+    defaults = {key: parameter.default for key, parameter in signature(GrowthManager).parameters.items()
+                if key != "max_experts"}
+    requested_growth = common.get("growth", {}) | overrides.get("growth", {})
+    _check_keys(requested_growth, defaults.keys() | {"mode"}, "growth")
+    options["growth"] = {"mode": "fixed", **defaults, **requested_growth}
+    if options["growth"]["mode"] not in {"fixed", "monitor", "evaluate"}:
+        raise ValueError("growth.mode must be fixed, monitor, or evaluate")
+    options["growth"]["monitor_only"] = options["growth"]["mode"] != "evaluate"
     if stage == "continual":
         options = {**CONTINUAL_DEFAULTS, **options}
-        defaults = {key: parameter.default for key, parameter in signature(GrowthManager).parameters.items()
-                    if key != "max_experts"}
-        _check_keys(options["growth"], defaults.keys(), "growth")
-        options["growth"] = defaults | options["growth"]
         _check_keys(options["growth_validation_data"], CACHE_OPTIONS, "growth_validation_data")
-        if options["candidate_epochs"] < 1 or (options["candidate_steps"] is not None and options["candidate_steps"] < 1):
-            raise ValueError("Candidate epochs and steps must be positive")
-        if options["scheduler"] != "none" or options["validation_interval_steps"]:
-            raise ValueError("Continual evaluation runs at growth decisions and epoch end; use scheduler none")
         if not options["candidate_training"] and (
             options["distillation_weight"] or any(pool["weight"] for pool in options["replay"].values())
         ):
@@ -1231,7 +1051,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         raise ValueError("Distillation requires the model checkpoint from before this stage")
     replay_pools = {name: pool for name, pool in options["replay"].items() if pool["weight"]}
     historical_validation = (options["growth_validation_sources"]
-                             if stage == "continual" and options["candidate_training"] else [])
+                             if stage == "continual" and options["growth"]["mode"] == "evaluate" else [])
     replay_sources = sorted(set(historical_validation) | {source for pool in replay_pools.values() for source in pool["sources"]})
     past_data = payload["progress"].get("data_provenance", {}) if payload else None
     data_stage = "continual" if stage == "finetune" and data["observation_cohort"] else stage
@@ -1246,10 +1066,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         torch.set_num_threads(options["cpu_threads"])
     seed_everything(options["training_seed"])
     expected_provenance = payload["encoder_provenance"] if payload else None
-    encoder = load_environmental_encoder(encoder_options, expected_provenance=expected_provenance).to(device)
-    if encoder.recurrent and not explicit_window and not payload:
+    encoder = (load_feature_provider(config["feature"], encoder_options, expected_provenance)
+               if "feature" in config else load_environmental_encoder(encoder_options, expected_provenance)).to(device)
+    if (encoder.recurrent or getattr(encoder, "kind", None) == "raw") and not explicit_window and not payload:
         data["gather_mode"] = "history_and_query_window"
-    if encoder.recurrent != (data["gather_mode"] == "history_and_query_window"):
+    if getattr(encoder, "kind", None) == "custom" and data["embedding_mode"] != "cached":
+        raise ValueError("A custom feature provider requires cached input")
+    if (encoder.recurrent or getattr(encoder, "kind", None) == "raw") != (
+        data["gather_mode"] == "history_and_query_window"
+    ):
         raise ValueError("The recurrent JEPA requires data.gather_mode: history_and_query_window; "
                          "legacy JEPA requires history or query_window")
     if payload:
@@ -1257,7 +1082,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if build_cache:
         if not data["cache_path"]:
             raise ValueError("Building embeddings requires data.cache_path")
-        return build_embedding_cache(data, loader_partitions([active]), encoder, device, options["batch_size"])
+        return build_embedding_cache(data, loader_partitions([active], options["products"]),
+                                     encoder, device, options["batch_size"])
 
     if payload:
         model = restore_model(payload).to(device)
@@ -1271,7 +1097,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             raise ValueError("Prior checkpoint label normalization does not match its frozen Training lineage")
     else:
         model_options = {"latent_dim": encoder.latent_dim, **model_options}
-        model = ContinualMethaneMoE(**model_options, label_normalization=training_label_statistics(active)).to(device)
+        model = ContinualMethaneMoE(**model_options,
+                                    label_normalization=training_label_statistics(active, options["products"])).to(device)
         normalization_source = active[0]
     if model.latent_dim != encoder.latent_dim:
         raise ValueError("MoE and encoder latent dimensions differ")
@@ -1286,8 +1113,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         raise ValueError("Resume requires the saved moe.routing_temperature")
 
     data_by_pool = {name: {**data, **pool["data"]} for name, pool in replay_pools.items()}
-    if historical_validation:
-        data_by_pool["growth_validation"] = {**data, **options["growth_validation_data"]}
+    if options["growth"]["mode"] == "evaluate" and split_history:
+        data_by_pool["growth_validation"] = {**data, **options.get("growth_validation_data", {})}
     for settings in data_by_pool.values():
         _check_cache_options(settings)
     all_data = [data, *data_by_pool.values()]
@@ -1313,6 +1140,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         "lineage": lineage,
         "source_checkpoint": past_settings["source_checkpoint"] if resume else str(Path(checkpoint).resolve()) if checkpoint else None,
         "encoder": {**encoder.provenance, "frozen": True},
+        **({"feature": {**encoder.provenance, "frozen": True}} if "feature" in config else {}),
         "moe": {**model.config, "routing_type": "dense"},
         "data": _without_cache_runtime(data),
         "training": {**options, "device": str(device), "output_dir": str(output.resolve()), "replay": replay_config,
@@ -1320,7 +1148,9 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                      "enabled_constraints": {key: bool(options[f"{key}_weight"])
                                              for key in ("balance", "sign", "expert", "physical_response")},
                      "calibration_trainable": bool(options["calibration_sources"]) and stage != "continual"},
-        "label_normalization": {"tasks": model.label_normalization.statistics, "training_manifest": normalization_source},
+        "label_normalization": (past_settings["label_normalization"] if payload else
+                                {"tasks": model.label_normalization.statistics,
+                                 "training_manifest": normalization_source, "products": options["products"]}),
         "best_validation": {"metric": "weighted_normalized_mse", "weighting": options["validation_weighting"],
                             "batches_per_product": options["validation_probe_batches_per_product"]},
     })
@@ -1332,8 +1162,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         changed.extend(f"training.{key}" for key, value in effective["training"].items()
                        if key not in runtime_keys and value != past_settings["training"].get(key))
         raise ValueError(f"Resume requires the saved effective configuration; changed: {', '.join(changed)}")
-    previous = payload if payload and stage == payload["stage"] == "continual" and not resume else None
-    history = list(payload["progress"].get("history", [])) if resume or previous else []
+    history = list(payload["progress"].get("history", [])) if resume else []
     criterion = _make_criterion(options, model, device, payload["criterion"] if payload else None)
     opened = []
 
@@ -1344,7 +1173,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
 
     log = TrainingLog(output)
     try:
-        loaders = make_loaders(data, loader_partitions([active]))
+        loaders = make_loaders(data, loader_partitions([active], options["products"]))
         replay = {}
         provenance = {"active_manifest": active[0], "historical_manifests": [ref for ref, _ in split_history],
                       "intersections": intersections, "train": loaders[0].dataset.provenance,
@@ -1354,13 +1183,23 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             replay[name] = make_loaders(data_by_pool[name], partitions)[0]
             provenance.setdefault("replay_train", {})[name] = replay[name].dataset.provenance
         held_out = None
-        if historical_validation:
-            partitions = loader_partitions(split_history, product_names(historical_validation))
+        historical_panels = {}
+        if "growth_validation" in data_by_pool:
+            partitions = loader_partitions(split_history)
             held_out = make_loaders(data_by_pool["growth_validation"], partitions)[1]
             provenance["growth_validation"] = held_out.dataset.provenance
+            for index, snapshot in enumerate(split_history):
+                key = f"{index}:{snapshot[0]['id']}:{snapshot[0]['sha256']}"
+                panel = make_loaders(data_by_pool["growth_validation"], loader_partitions([snapshot]))[1]
+                historical_panels[key] = panel
+            provenance["growth_validation_stages"] = {
+                key: loader.dataset.provenance for key, loader in historical_panels.items()}
         if resume and provenance != past_data:
             raise ValueError("Training data provenance changed since the checkpoint was saved")
-        data_mode = data["simulation_mode"] if stage == "pretrain" else "observation"
+        baseline_manifest = active[1].get("version") == "baseline-temporal-v1"
+        data_mode = ("baseline_temporal_v1" if baseline_manifest else
+                     data["simulation_mode"] if stage == "pretrain" else "observation")
+        expected_streaming = stage == "pretrain" and (baseline_manifest or data_mode == "full")
         with directory_lock(output, ".training.lock"):
             check_run_directory(output, resume)
             for role, loader in zip(("train", "validation"), loaders):
@@ -1369,7 +1208,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                 if (identity["split"] != role or len(loader.dataset) != sum(counts)
                         or identity["manifests"] != [active[0]]
                         or identity["data_modes"] != {active[0]["sha256"]: data_mode}
-                        or loader.dataset.streaming != (data_mode == "full")):
+                        or loader.dataset.streaming != expected_streaming):
                     raise ValueError(f"MoE {role} loader does not match the frozen manifest members, role, or mode")
                 if stage != "continual" and (not counts or not all(counts)):
                     raise ValueError(f"Every active product requires valid labels in the {role} partition")
@@ -1385,11 +1224,12 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                         f"train {len(loaders[0].dataset):,} val {len(loaders[1].dataset):,}")
             log.summary(f"Encoder weights {encoder.provenance['weights_sha256']} | "
                         f"normalization Training manifest {normalization_source['sha256']}")
-            if stage == "continual":
-                cohort = sum(manifest["settings"]["kind"] != "simulation" for _, manifest in split_history)
-                return _continual(model, encoder, criterion, loaders, replay, held_out, effective, options,
-                                  payload if resume else None, previous, teacher, device, amp_dtype,
-                                  output, history, provenance, cohort, log)
+            if options["growth"]["mode"] != "fixed":
+                from .growth_run import fit_with_growth
+
+                return fit_with_growth(model, encoder, criterion, loaders, replay, held_out, effective, options,
+                                       stage, payload if resume else None, teacher, device, amp_dtype,
+                                       output, history, provenance, log, historical_panels=historical_panels)
             best, _ = _fit(model, encoder, criterion, loaders, replay, effective, options, stage,
                            payload if resume else None, teacher, device, amp_dtype, output, history, provenance, log)
             return {"checkpoint": str(output / "last.pt"), "best_checkpoint": best, "history": history}

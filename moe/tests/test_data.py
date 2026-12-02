@@ -15,6 +15,7 @@ from encoding.dataset import EnvironmentalCollator
 from encoding.training import load_config
 from moe import data
 from moe.cache import EmbeddingCache, build_embedding_cache
+from moe.encoder import load_feature_provider
 from moe.checkpoint import FORMAT_VERSION, load_checkpoint, restore_model
 from moe.model import ContinualMethaneMoE, MoELoss
 from moe.simulation import block_ids
@@ -671,3 +672,85 @@ def test_real_tem_query_centers_match_native_labels_and_era5(product, raw_lat, r
     finally:
         for source in sources.values():
             source.close()
+
+
+def test_feature_provider_fixes_definition_normalization_and_dimension():
+    raw = load_feature_provider({"kind": "raw"})
+    assert raw.latent_dim == 103
+    assert raw.provenance["input_dimension"] == 103
+    assert len(raw.provenance["feature_definition"]["columns"]) == 103
+    torch.testing.assert_close(raw(torch.ones(2, 103)), torch.ones(2, 103))
+    with pytest.raises(ValueError, match="Cached features must have shape"):
+        raw.accept_cached(torch.ones(2, 64))
+    custom = {"kind": "custom", "input_dimension": 17, "definition": {"name": "fixed-v1"},
+              "normalization": {"kind": "identity"}, "preprocessing_sha256": "test"}
+    fixed = load_feature_provider(custom)
+    torch.testing.assert_close(fixed.accept_cached(torch.ones(2, 17)), torch.ones(2, 17))
+    assert fixed.provenance["feature_sha256"] != raw.provenance["feature_sha256"]
+    with pytest.raises(ValueError, match="Feature provider"):
+        load_feature_provider({**custom, "normalization": {"kind": "standardized"}},
+                              expected_provenance=fixed.provenance)
+
+
+def test_existing_raw_feature_cache_requires_matching_baseline_manifest():
+    from baseline.manifests import load_manifest, partitions
+    from moe.cache import ProductFeatureCache
+
+    path = next(Path("baseline/runs/features-v1/raw/chamber").glob("*/metadata.json"), None)
+    if path is None:
+        pytest.skip("Existing Chamber Raw Feature Cache is required")
+    provider = load_feature_provider({"kind": "raw"})
+    config = {"baseline_manifest_dir": "baseline/runs/manifests-v1", "cache_paths": {"chamber": str(path.parent)},
+              "cache_dtype": "float16", "cache_export": {"precision": "fp32"}}
+    cache = ProductFeatureCache(config, provider)
+    try:
+        manifest = load_manifest(config["baseline_manifest_dir"], "chamber", verify_sources=False)
+        split = partitions(config["baseline_manifest_dir"], manifest, "chamber")[0]
+        cache.validate_partition(split[1])
+        rows = cache.read(split[0][0][:2])
+        assert len(rows) == 2 and all(row.shape == (103,) and torch.isfinite(row).all() for row in rows)
+        with pytest.raises(ValueError, match="matching baseline"):
+            cache.validate_partition({"manifests": [{"sha256": "other"}]})
+    finally:
+        cache.close()
+
+
+def test_baseline_manifest_adapter_uses_its_own_training_normalization():
+    if not Path("baseline/runs/manifests-v1/baseline-temporal-v1.json").is_file():
+        pytest.skip("Fixed Task 6B baseline manifest is required")
+    settings = {"baseline_manifest_dir": "baseline/runs/manifests-v1"}
+    active, history, replay, checks = stage_manifests(
+        settings, ["FLUXNET", "Chamber"], "finetune", None, resume=False, replay_sources=[])
+    assert not history and not replay
+    assert checks["baseline_manifest_sha256"] == active[0]["sha256"]
+    partitions = loader_partitions([active], ["fluxnet", "chamber"])
+    assert [sum(map(len, segments)) for segments, _ in partitions] == [28267, 9229]
+    assert all(part[1]["manifests"] == [active[0]] for part in partitions)
+    scales = training_label_statistics(active, ["fluxnet", "chamber"])
+    for product in ("fluxnet", "chamber"):
+        row = active[1]["products"][product]
+        assert scales[row["task"]]["count"] == row["training_normalization"]["count"]
+        assert scales[row["task"]]["mean"] == row["training_normalization"]["mean"]
+    inherited = {"active_manifest": active[0], "historical_manifests": []}
+    resumed, past, _, _ = stage_manifests(settings, ["FLUXNET", "Chamber"], "finetune", inherited,
+                                          resume=True, replay_sources=[])
+    assert resumed[0] == active[0] and not past
+
+
+def test_feature_cache_rejects_different_provider_provenance(tmp_path):
+    from contextlib import closing
+    import json
+
+    raw = load_feature_provider({"kind": "raw"})
+    query = QuerySpec(40, -90, "2020-01-01", "2020-01-02")
+    path = data.save_embedding_cache(tmp_path / "cache", [(query, torch.ones(103))], raw.provenance)
+    stored = json.loads((path / "metadata.json").read_text())
+    assert stored["feature_sha256"] == raw.provenance["feature_sha256"]
+    with closing(EmbeddingCache({"cache_path": path}, raw.provenance)) as cache:
+        torch.testing.assert_close(cache.read([{"query": query, "product": "chamber"}])[0], torch.ones(103))
+    changed = load_feature_provider({"kind": "custom", "input_dimension": 103,
+                                     "definition": {"name": "different"},
+                                     "normalization": {"kind": "identity"},
+                                     "preprocessing_sha256": "different"})
+    with pytest.raises(ValueError, match="Embedding cache version differs"):
+        EmbeddingCache({"cache_path": path}, changed.provenance)

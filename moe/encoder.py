@@ -128,6 +128,104 @@ class EnvironmentalEmbedding(nn.Module):
         return latent.detach()
 
 
+class FrozenFeatureProvider(nn.Module):
+    """Expose the same frozen feature interface for raw and encoded inputs."""
+
+    def __init__(self, source, kind, definition, normalization):
+        super().__init__()
+        self.source = source
+        self.kind = kind
+        self.latent_dim = source.latent_dim
+        self.registry = getattr(source, "registry", None)
+        self.sampling = getattr(source, "sampling", None)
+        self.recurrent = getattr(source, "recurrent", False)
+        base = source.provenance
+        definition_hash = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+        normalization_hash = hashlib.sha256(json.dumps(normalization, sort_keys=True).encode()).hexdigest()
+        identity = {"provider": kind, "definition": definition_hash, "normalization": normalization_hash,
+                    "input_dimension": self.latent_dim, "weights": base.get("weights_sha256"),
+                    "query_version": base.get("query_version"), "sampling": base.get("sampling"),
+                    "drivers": base.get("drivers"), "preprocessing_version": base.get("preprocessing_version"),
+                    "model_config": base.get("model_config")}
+        self.provenance = {**base, "feature_provider": kind, "feature_definition": definition,
+                           "feature_definition_sha256": definition_hash, "normalization": normalization,
+                           "normalization_sha256": normalization_hash, "input_dimension": self.latent_dim,
+                           "feature_sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()}
+        self.source.requires_grad_(False)
+        self.eval()
+
+    def train(self, mode=True):
+        return super().train(False)
+
+    def make_gatherer(self):
+        if self.registry is None:
+            raise ValueError("A custom cached feature provider has no online extractor")
+        return MultiResolutionGatherer(self.registry, build_data_sources(self.registry, self.sampling), self.sampling)
+
+    def extract(self, contexts):
+        if self.kind != "raw":
+            raise ValueError("Only the raw provider extracts features from gathered contexts")
+        return self.source.extract(contexts)
+
+    def forward(self, batch):
+        return self.source(batch)
+
+    def accept_cached(self, features):
+        if features.ndim != 2 or features.shape[-1] != self.latent_dim:
+            raise ValueError(f"Cached features must have shape [B, {self.latent_dim}]")
+        return features.detach()
+
+
+class _CachedFeatureSource(nn.Module):
+    def __init__(self, dimension, provenance):
+        super().__init__()
+        self.latent_dim = dimension
+        self.provenance = provenance
+
+    def forward(self, features):
+        return features
+
+
+def load_feature_provider(feature_config, encoder_options=None, expected_provenance=None):
+    """Load one immutable feature definition and reject incompatible recovery."""
+    if feature_config is None:
+        return load_environmental_encoder(encoder_options or {}, expected_provenance)
+    kind = feature_config.get("kind", "raw")
+    if kind == "custom":
+        dimension = feature_config["input_dimension"]
+        definition = feature_config["definition"]
+        normalization = feature_config["normalization"]
+        if not isinstance(dimension, int) or dimension < 1 or not definition or not normalization:
+            raise ValueError("A custom feature provider requires a positive dimension, definition, and normalization")
+        source = _CachedFeatureSource(dimension, {"model_config": {"latent_dim": dimension},
+            "weights_sha256": feature_config.get("weights_sha256"),
+            "query_version": feature_config.get("query_version", "custom-fixed-query-v1"),
+            "preprocessing_version": feature_config["preprocessing_sha256"],
+            "sampling": feature_config.get("sampling", {}), "drivers": feature_config.get("drivers", {})})
+    elif kind == "jepa":
+        source = load_environmental_encoder(feature_config.get("encoder", encoder_options or {}))
+        definition = {"kind": "frozen_jepa", "architecture": source.provenance["model_config"]}
+        normalization = {"kind": "registry_fixed", "registry": source.registry.to_dict()}
+    elif kind in {"raw", "random", "autoencoder"}:
+        from baseline.features import feature_source
+
+        defaults = load_config(REPO_ROOT / "baseline/configs/temporal.yaml")
+        settings = {**defaults, **feature_config}
+        source = feature_source(settings, kind, feature_config.get("encoder_seed", defaults["encoder_seed"]),
+                                persist=feature_config.get("persist", True))
+        definition = source.provenance.get("definition", {"kind": kind, "architecture": source.provenance["model_config"]})
+        normalization = {"kind": "registry_fixed", "registry": source.registry.to_dict()}
+    else:
+        raise ValueError(f"Unsupported feature provider: {kind}")
+    provider = FrozenFeatureProvider(source, kind, definition, normalization)
+    if expected_provenance is not None:
+        if (expected_provenance.get("feature_sha256") != provider.provenance["feature_sha256"]
+                or any(expected_provenance.get(key) != provider.provenance.get(key)
+                       for key in EMBEDDING_VERSION_KEYS)):
+            raise ValueError("Feature provider, definition, normalization, or input dimension differs from the checkpoint")
+    return provider
+
+
 def load_environmental_encoder(config, expected_provenance=None):
     if unknown := config.keys() - ENCODER_OPTIONS:
         raise ValueError(f"Unsupported encoder options: {sorted(unknown)}")

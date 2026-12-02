@@ -26,7 +26,8 @@ from moe.data import ADAPTERS, DATA_QUERY_VERSION, MoEDatasetAdapter, ShardBatch
 from .features import (EXPERIMENTS, GATHER_MODE, BaselineCachePreparation, EndToEndRegressor, MethaneMLP, RawDrivers,
                        environment_config, feature_source)
 from .manifests import digest, label_statistics, load_manifest, partitions, prepare_manifests
-from .raw_ablation import EMBEDDING_DIM, RAW_ABLATIONS, fit_raw_autoencoder, load_raw_encoder, open_raw_cache, raw_encoder
+from .raw_ablation import (EMBEDDING_DIM, RAW_ABLATIONS, fit_raw_autoencoder, load_raw_encoder, open_raw_cache,
+                           parameter_matched_mlp, raw_encoder)
 
 
 CHECKPOINT_FORMAT = "methane-baseline-v1"
@@ -267,13 +268,20 @@ class RegressionRun:
                     self.feature, selected = load_raw_encoder(config, product, self.seed, self.raw_cache.identity)
                 self.model = MethaneMLP(EMBEDDING_DIM)
                 source.update(weights_sha256=selected["weights_sha256"], reconstruction_best=selected)
-            else:
+            elif experiment == "raw_deep_mlp":
                 self.model = nn.Sequential(raw_encoder(), nn.GELU(), MethaneMLP(EMBEDDING_DIM))
+            else:
+                moe_config = load_config(config.get("parameter_match_moe_config", "moe/configs/moe.yaml"))
+                self.model, match = parameter_matched_mlp(moe_config["moe"])
+                source["parameter_match"] = match
         else:
             with torch.random.fork_rng(devices=[]):
                 self.feature = feature_source(config, experiment, self.encoder_seed, persist=persist)
             self.model = MethaneMLP(self.feature.latent_dim)
             source = self.feature.provenance
+            if experiment == "raw" and config.get("reuse_existing_raw_cache", False):
+                self.raw_cache = open_raw_cache(config, manifest, product, self.registry, self.sampling)
+                source = {**source, "raw_cache_sha256": self.raw_cache.identity}
         self.model.to(self.device)
         if self.feature is not None:
             self.feature.to(self.device)

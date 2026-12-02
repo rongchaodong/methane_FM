@@ -548,6 +548,30 @@ def _check_new_cohort(history, manifest):
 
 
 def stage_manifests(config, sources, stage, past_data, *, resume, replay_sources):
+    if config.get("baseline_manifest_dir"):
+        from baseline.manifests import FILENAME, VERSION, load_manifest
+
+        directory = Path(config["baseline_manifest_dir"])
+        manifest = load_manifest(directory)
+        ref = {"id": VERSION, "path": str((directory / FILENAME).resolve()),
+               "sha256": manifest["content_sha256"]}
+        if past_data:
+            previous = [past_data.get("active_manifest"), *past_data.get("historical_manifests", [])]
+            if any(item != ref for item in previous):
+                raise ValueError("Baseline manifest differs from the checkpoint Training lineage")
+        if config.get("observation_cohort"):
+            raise ValueError("The fixed baseline manifest cannot represent a new observation cohort")
+        names = product_names(sources)
+        if missing := set(names) - manifest["products"].keys():
+            raise ValueError(f"Baseline manifest lacks stage products: {sorted(missing)}")
+        history_refs = list(past_data.get("historical_manifests", [])) if past_data else []
+        if past_data and not resume and ref not in history_refs:
+            history_refs.append(ref)
+        history = [(item, manifest) for item in history_refs]
+        replay_names = product_names(replay_sources) if replay_sources else []
+        if replay_names and not history:
+            raise ValueError("Historical validation or replay requires an inherited baseline stage")
+        return (ref, manifest), history, replay_names, {"baseline_manifest_sha256": ref["sha256"]}
     if past_data is None:
         past_data = {}
     elif not past_data.get("active_manifest"):
@@ -576,6 +600,27 @@ def stage_manifests(config, sources, stage, past_data, *, resume, replay_sources
 
 def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
     """Project frozen records onto the fitting inputs and their split-local metadata."""
+    snapshots = list(snapshots)
+    if snapshots and all(manifest.get("version") == "baseline-temporal-v1" for _, manifest in snapshots):
+        from baseline.manifests import partitions as baseline_partitions
+
+        results = []
+        for role in roles:
+            segments = []
+            provenance = {"split": role, "flux_unit": FLUX_UNIT, "manifests": [], "products": {}, "data_modes": {}}
+            for ref, manifest in snapshots:
+                selected = sorted(set(manifest["products"]) if names is None else set(names) & manifest["products"].keys())
+                if not selected:
+                    continue
+                provenance["manifests"].append(ref)
+                provenance["data_modes"][ref["sha256"]] = "baseline_temporal_v1"
+                for product in selected:
+                    part = baseline_partitions(Path(ref["path"]).parent, manifest, product, roles=(role,))[0]
+                    segments.extend(part[0])
+                    provenance["products"][product] = {"target_type": manifest["products"][product]["task"],
+                                                       "valid_labels": sum(map(len, part[0]))}
+            results.append((segments, provenance))
+        return results
     partitions = []
     grids = {}
     for split in roles:
@@ -619,10 +664,33 @@ def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
     return partitions
 
 
-def training_label_statistics(snapshot):
+def training_label_statistics(snapshot, products=None):
     """Merge full-coverage, unweighted Training moments independently by task."""
+    if snapshot[1].get("version") == "baseline-temporal-v1":
+        selected = snapshot[1]["products"] if products is None else {
+            name: snapshot[1]["products"][name] for name in products}
+        moments = {}
+        for product in selected.values():
+            row = product["training_normalization"]
+            task, count, mean, std = product["task"], row["count"], row["mean"], row["std"]
+            old_count, old_mean, old_m2 = moments.get(task, (0, 0.0, 0.0))
+            total = old_count + count
+            delta = mean - old_mean
+            moments[task] = (total, old_mean + delta * count / total,
+                             old_m2 + std**2 * count + delta**2 * old_count * count / total)
+        if missing := set(TARGET_TYPES) - moments.keys():
+            if products is None:
+                raise ValueError(f"Label normalization requires valid Training labels for: {sorted(missing)}")
+            fallback = training_label_statistics(snapshot)
+            for task in missing:
+                row = fallback[task]
+                moments[task] = (row["count"], row["mean"], row["std"] ** 2 * row["count"])
+        return {task: {"count": count, "mean": mean, "std": math.sqrt(m2 / count)}
+                for task, (count, mean, m2) in moments.items()}
     moments = {}
-    for product in snapshot[1]["products"].values():
+    selected = (snapshot[1]["products"] if products is None else
+                {name: snapshot[1]["products"][name] for name in products})
+    for product in selected.values():
         partition = product["splits"]["train"]
         count = partition["stats"]["valid_labels"]
         if not count:
@@ -646,13 +714,26 @@ def training_label_statistics(snapshot):
         moments[task] = (total, previous_mean + delta * count / total,
                          previous_m2 + variance * count + delta**2 * previous_count * count / total)
     if missing := set(TARGET_TYPES) - moments.keys():
-        raise ValueError(f"Label normalization requires valid Training labels for: {sorted(missing)}")
+        if products is None:
+            raise ValueError(f"Label normalization requires valid Training labels for: {sorted(missing)}")
+        # An unused output head keeps the manifest-wide scale for checkpoint compatibility.
+        fallback = training_label_statistics(snapshot)
+        for task in missing:
+            row = fallback[task]
+            moments[task] = (row["count"], row["mean"], row["std"] ** 2 * row["count"])
     return {task: {"count": count, "mean": mean, "std": math.sqrt(m2 / count)}
             for task, (count, mean, m2) in moments.items()}
 
 
 def audit_summary(snapshot, checks, batch_size=8):
     ref, manifest = snapshot
+    if manifest.get("version") == "baseline-temporal-v1":
+        return {"manifest": ref, "flux_unit": manifest["flux_unit"], "lineage_intersections": checks,
+                "evaluation_scope": manifest["evaluation_scope"],
+                "products": {name: {"source": product["source"], "task": product["task"],
+                                    "training_normalization": product["training_normalization"],
+                                    "splits": {role: part["stats"] for role, part in product["splits"].items()}}
+                             for name, product in manifest["products"].items()}}
     result = {
         "manifest": ref, "flux_unit": manifest["flux_unit"], "split_seed": manifest["settings"]["split_seed"],
         "algorithm": manifest["settings"]["algorithm"],

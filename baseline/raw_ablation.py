@@ -3,6 +3,7 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 from time import perf_counter
 
@@ -17,15 +18,18 @@ from encoding.validation import LatentMetrics
 from moe.cache import EmbeddingCache, INFERENCE_DTYPES, _write_json
 from moe.data import DATA_QUERY_VERSION, SPLITS
 from moe.encoder import preprocessing_fingerprint
+from moe.model import ContinualMethaneMoE
 
 from . import features
 from .manifests import load_manifest
 
 
-RAW_ABLATIONS = ("raw_autoencoder", "raw_deep_mlp")
+RAW_ABLATIONS = ("raw_autoencoder", "raw_deep_mlp", "parameter_matched_mlp")
 RAW_DIM = 103
 EMBEDDING_DIM = 64
 RECONSTRUCTION_FORMAT = "methane-raw-autoencoder-v1"
+LEGACY_RAW_CACHE_VERSION = "4e0675fe15500fda3f40216a2939fb18f831983a2a707e788944ecd55e34e0fe"
+LEGACY_RAW_REGISTRY_SHA256 = "f6715c72f11d404fa481465071a23ad5cc85e6fd9a8889970529d560fa0c17f3"
 RECONSTRUCTION_GROUPS = {
     "daily": slice(0, 30), "static_continuous": slice(30, 37), "categorical": slice(37, 90),
     "annual": slice(90, 94), "metadata": slice(94, 103),
@@ -34,6 +38,27 @@ RECONSTRUCTION_GROUPS = {
 
 def raw_encoder():
     return nn.Sequential(nn.Linear(RAW_DIM, 128), nn.GELU(), nn.Linear(128, EMBEDDING_DIM))
+
+
+def parameter_matched_mlp(moe_options, input_dim=RAW_DIM):
+    """Match a dense model's trainable count to the configured initial MoE."""
+    with torch.random.fork_rng(devices=[]):
+        reference = ContinualMethaneMoE(latent_dim=input_dim, **moe_options)
+    target = sum(parameter.numel() for parameter in reference.parameters())
+
+    def count(width):
+        # input -> width -> width -> 32 -> 1, including every bias.
+        return width * width + (input_dim + 34) * width + 65
+
+    estimate = (math.sqrt((input_dim + 34) ** 2 + 4 * max(target - 65, 0)) - (input_dim + 34)) / 2
+    choices = (max(1, math.floor(estimate)), max(1, math.ceil(estimate)))
+    width = min(choices, key=lambda value: abs(count(value) - target))
+    model = nn.Sequential(nn.Linear(input_dim, width), nn.GELU(), nn.Linear(width, width), nn.GELU(),
+                          nn.Linear(width, 32), nn.GELU(), nn.Linear(32, 1), nn.Flatten(0))
+    matched = sum(parameter.numel() for parameter in model.parameters())
+    return model, {"reference_moe": moe_options, "reference_trainable_parameters": target,
+                   "hidden_dims": [width, width, 32], "trainable_parameters": matched,
+                   "relative_parameter_difference": (matched - target) / target}
 
 
 class RawAutoencoder(nn.Module):
@@ -70,7 +95,13 @@ def open_raw_cache(config, manifest, product, registry, sampling):
     matches = []
     for path in directory.glob("*/metadata.json"):
         stored = json.loads(path.read_text())
-        if all(stored.get(key) == value for key, value in expected.items()):
+        same_definition = all(stored.get(key) == value for key, value in expected.items()
+                              if key != "preprocessing_version")
+        original_registry = sha256(json.dumps(registry.to_dict(), sort_keys=True).encode()).hexdigest()
+        version = stored.get("preprocessing_version")
+        version_matches = version == expected["preprocessing_version"] or (
+            version == LEGACY_RAW_CACHE_VERSION and original_registry == LEGACY_RAW_REGISTRY_SHA256)
+        if same_definition and version_matches:
             matches.append((path.parent, stored))
     if len(matches) != 1:
         raise ValueError(f"Expected one matching existing Raw Feature Cache in {directory}, found {len(matches)}")

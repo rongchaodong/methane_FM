@@ -8,6 +8,7 @@ cache_dir: baseline/runs/features-v1
 random_encoder_dir: baseline/runs/random-encoders-v1
 spatial_sampling_seed: 42
 encoder_seed: 42
+parameter_match_moe_config: moe/configs/moe.yaml
 jepa:
   checkpoint: encoding/model_save/environmental_jepa_global/best.pt
   expected_best_epoch: 2

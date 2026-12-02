@@ -25,7 +25,8 @@ from moe.data import ADAPTERS
 
 from .features import EXPERIMENTS
 from .manifests import partitions
-from .train import CONFIG_PATH, NativeBenchmarkPanel, RegressionMetrics, RegressionRun, _memory, make_loader
+from .raw_ablation import RAW_ABLATIONS
+from .train import CONFIG_PATH, NativeBenchmarkPanel, RegressionMetrics, RegressionRun, _memory, make_loader, panel_samples
 
 
 def _rss_bytes():
@@ -164,10 +165,16 @@ def _scenarios(batch_sizes, workers, reference_size):
 
 def _case(args, base, experiment, product, output):
     config = deepcopy(base)
-    config.update(scope="smoke", output_dir=str(output / "runs"), cache_dir=str(output / "features"),
-                  random_encoder_dir=str(output / "random"), smoke_rows_per_role=args.rows)
+    if experiment in RAW_ABLATIONS:
+        config.update(scope="formal", output_dir=str(output / "runs"))
+        config.pop("smoke_rows_per_role", None)
+    else:
+        config.update(scope="smoke", output_dir=str(output / "runs"), cache_dir=str(output / "features"),
+                      random_encoder_dir=str(output / "random"), smoke_rows_per_role=args.rows)
     if args.autoencoder_export:
         config["autoencoder_export"] = str(args.autoencoder_export)
+    if torch.device(args.device).type == "cpu":
+        config["training"].update(mixed_precision="fp32", pin_memory=False)
     config["cache"]["cache_export"]["num_workers"] = args.cache_workers
     config["frozen"]["features"] = "cached"
     run = RegressionRun(config, experiment, product, device=args.device)
@@ -180,7 +187,11 @@ def _case(args, base, experiment, product, output):
               "formal_counts": {role: sum(map(len, part[0])) for role, part in formal.items()},
               "manifest_sha256": run.manifest["content_sha256"], "parameters": run.parameters,
               "feature_cache": None, "training": []}
-    if experiment != "end_to_end":
+    if run.raw_cache is not None:
+        result["feature_cache"] = {"existing_raw_cache_path": str(run.raw_cache.path),
+                                   "identity_sha256": run.raw_cache.identity,
+                                   "storage_precision": run.cache_config["cache_dtype"]}
+    elif experiment != "end_to_end":
         fresh = not (Path(run.cache_config["cache_path"]) / "metadata.json").exists()
         with measure(run.device) as cache_time:
             generated = run.cache(("train", "validation", "testing"))
@@ -200,8 +211,11 @@ def _case(args, base, experiment, product, output):
     for role, part in formal.items():
         segment = part[0][0]
         if hasattr(segment, "shard_lengths"):
-            panel = NativeBenchmarkPanel(segment, run.counts[role])
+            panel = NativeBenchmarkPanel(segment, min(args.rows, run.counts[role]))
             run.parts[role] = ([panel], run.parts[role][1])
+        elif experiment in RAW_ABLATIONS:
+            run.parts[role] = ([panel_samples(segment, args.rows)], run.parts[role][1])
+    result["panel_counts"] = {role: sum(map(len, part[0])) for role, part in run.parts.items()}
     batches = args.encoder_batches if experiment == "end_to_end" else args.frozen_batches
     reference = args.reference_encoder if experiment == "end_to_end" else args.reference_frozen
     limited = set()
@@ -382,7 +396,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="mode", required=True)
     baselines = sub.add_parser("temporal")
     baselines.add_argument("--products", choices=tuple(ADAPTERS), nargs="+", default=list(ADAPTERS))
-    baselines.add_argument("--experiments", choices=EXPERIMENTS, nargs="+", default=list(EXPERIMENTS))
+    baselines.add_argument("--experiments", choices=EXPERIMENTS + RAW_ABLATIONS, nargs="+", default=list(EXPERIMENTS))
     baselines.add_argument("--autoencoder-export", type=Path)
     baselines.add_argument("--rows", type=int, default=4096)
     baselines.add_argument("--frozen-batches", type=int, nargs="+", default=[256, 512, 1024, 2048, 4096])

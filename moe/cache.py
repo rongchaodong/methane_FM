@@ -81,6 +81,10 @@ class EmbeddingCache:
         if gather_mode not in GATHER_MODES:
             raise ValueError(f"Invalid embedding cache gather_mode; expected one of {sorted(GATHER_MODES)}")
         metadata = {key: encoder_metadata[key] for key in EMBEDDING_VERSION_KEYS}
+        for key in ("feature_provider", "feature_definition_sha256", "normalization_sha256",
+                    "input_dimension", "feature_sha256"):
+            if key in encoder_metadata:
+                metadata[key] = encoder_metadata[key]
         encoding_dtype = INFERENCE_DTYPES[config.get("cache_export", {}).get("precision", "fp32")]
         metadata.update(format_version=CACHE_FORMAT, data_query_version=DATA_QUERY_VERSION,
                         gather_mode=gather_mode, simulation_daily_start=as_datetime(
@@ -251,6 +255,73 @@ class EmbeddingCache:
         return result
 
 
+class ProductFeatureCache:
+    """Read product-specific baseline caches from one frozen manifest."""
+
+    def __init__(self, config, provider):
+        if provider is None or not config.get("baseline_manifest_dir"):
+            raise ValueError("Product caches require a feature provider and baseline_manifest_dir")
+        from baseline.features import GATHER_MODE
+        from baseline.manifests import load_manifest
+        from baseline.raw_ablation import open_raw_cache
+
+        manifest = load_manifest(config["baseline_manifest_dir"], verify_sources=False)
+        self.manifest_sha256 = manifest["content_sha256"]
+        self.caches = {}
+        for product, requested in config["cache_paths"].items():
+            if product not in manifest["products"]:
+                raise ValueError(f"Product {product} is absent from the selected baseline manifest")
+            requested = Path(requested).resolve()
+            if provider.kind == "raw":
+                baseline_config = {"cache_dir": str(requested.parents[2]),
+                                   "cache": {"cache_dtype": config["cache_dtype"],
+                                             "cache_export": config.get("cache_export", {})}}
+                cache = open_raw_cache(baseline_config, manifest, product, provider.registry, provider.sampling)
+                if cache.path.resolve() != requested:
+                    cache.close()
+                    raise ValueError(f"Raw cache path differs from the verified baseline cache for {product}")
+            else:
+                stored = json.loads((requested / "metadata.json").read_text())
+                identity = stored.get("feature_identity", {})
+                expected = provider.provenance
+                if (identity.get("manifest_sha256") != self.manifest_sha256
+                        or identity.get("product") != product
+                        or identity.get("experiment") != provider.kind
+                        or identity.get("feature_definition") != expected["feature_definition"]
+                        or stored.get("latent_dim") != provider.latent_dim
+                        or any(stored.get(key) != expected.get(key) for key in
+                               ("weights_sha256", "query_version", "sampling", "drivers", "model_config",
+                                "preprocessing_version"))
+                        or stored.get("gather_mode") != GATHER_MODE):
+                    raise ValueError(f"Baseline feature cache is incompatible for {product}")
+                cache = EmbeddingCache({"cache_path": requested, "cache_dtype": stored["storage_dtype"],
+                                        "gather_mode": GATHER_MODE, "feature_identity": identity,
+                                        "cache_export": {"precision": "fp32" if stored["encoding_dtype"] == "float32" else "bf16"}},
+                                       stored)
+            self.caches[product] = cache
+        self.identity = {product: cache.identity for product, cache in self.caches.items()}
+
+    def validate_partition(self, provenance):
+        if not any(ref.get("sha256") == self.manifest_sha256 for ref in provenance.get("manifests", [])):
+            raise ValueError("Baseline feature cache requires the matching baseline Training and Validation manifest")
+
+    def read(self, samples):
+        result = [None] * len(samples)
+        grouped = defaultdict(list)
+        for index, sample in enumerate(samples):
+            grouped[sample["product"]].append((index, sample))
+        for product, rows in grouped.items():
+            if product not in self.caches:
+                raise ValueError(f"No feature cache is configured for product {product}")
+            for (index, _), value in zip(rows, self.caches[product].read([sample for _, sample in rows])):
+                result[index] = value
+        return result
+
+    def close(self):
+        for cache in self.caches.values():
+            cache.close()
+
+
 def save_embeddings(path, entries, encoder_metadata, *, simulation=False, dtype="float32", gather_mode="history",
                     simulation_daily_start="1979-01-01"):
     config = {"cache_path": path, "cache_dtype": dtype, "gather_mode": gather_mode,
@@ -270,7 +341,7 @@ class CachePreparation:
     """Read and collate one bounded native time block in its assigned process."""
 
     def __init__(self, config, encoder, *, profile=False):
-        self.config, self.registry = config, encoder.registry
+        self.config, self.encoder, self.registry = config, encoder, encoder.registry
         self.sampling = getattr(encoder, "sampling", None)
         self.make_gatherer = encoder.make_gatherer if self.sampling is None else None
         self.profile = profile
@@ -284,7 +355,8 @@ class CachePreparation:
             options = source_cache_options(self.sampling, self.config.get("cache_export", {}))
             self.gatherer = MultiResolutionGatherer(self.registry, build_data_sources(self.registry, options), options)
         self.collator = MoECollator(gatherer=self.gatherer, gather_mode=self.config.get("gather_mode", "history"),
-                                    simulation_daily_start=self.config.get("simulation_daily_start", "1979-01-01"))
+                                    simulation_daily_start=self.config.get("simulation_daily_start", "1979-01-01"),
+                                    feature_provider=self.encoder)
         if self.profile:
             for source in self.gatherer.sources.values():
                 if source.spec.frequency == "daily":
@@ -301,6 +373,8 @@ class CachePreparation:
         return self.collator.gather_contexts(samples)
 
     def collate_contexts(self, contexts):
+        if getattr(self.encoder, "kind", None) == "raw":
+            return self.encoder.extract(contexts)
         return self.collator.environmental_collator.collate_contexts(contexts)
 
     def __getitem__(self, request):
@@ -347,7 +421,7 @@ def encode_cache_block(encoder, inputs, device, batch_size, precision="fp32", *,
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
         if not getattr(encoder, "recurrent", False):
             return run("encode", lambda: encoder(batch).float().cpu())
-        model = encoder.encoder
+        model = encoder.source.encoder if getattr(encoder, "kind", None) in {"jepa", "random", "autoencoder"} else encoder.encoder
         daily = run("spatial", model.encode_daily, batch)
         days = batch["sequence_days"]
         lengths = batch["lengths"]
@@ -409,8 +483,11 @@ def _recover_shards(cache):
 
 @torch.inference_mode()
 def build_embedding_cache(config, partitions, encoder, device, batch_size, *, preparation_factory=CachePreparation):
-    if isinstance(encoder, EnvironmentalEmbedding):
-        if weights_fingerprint(encoder.encoder.state_dict()) != encoder.provenance["weights_sha256"]:
+    if getattr(encoder, "kind", None) == "custom":
+        raise ValueError("A custom cached feature provider requires an externally prepared feature cache")
+    source = encoder.source if getattr(encoder, "kind", None) in {"jepa", "random", "autoencoder"} else encoder
+    if isinstance(source, EnvironmentalEmbedding):
+        if weights_fingerprint(source.encoder.state_dict()) != encoder.provenance["weights_sha256"]:
             raise ValueError("Frozen Encoder weights differ from the Cache provenance")
         if driver_inventory(encoder.registry, sample_large=True) != encoder.provenance["drivers"]:
             raise ValueError("Environmental driver files differ from the Cache provenance")

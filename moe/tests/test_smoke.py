@@ -12,9 +12,9 @@ from encoding.model import save_encoder
 from moe.checkpoint import load_checkpoint, restore_encoder, restore_model, restore_rng, save_checkpoint
 from moe.data import _collator, save_embedding_cache
 from moe.encoder import EnvironmentalEmbedding, driver_inventory, load_environmental_encoder, weights_fingerprint
-from moe.growth import CandidateTrainer, GrowthManager
+from moe.growth import CandidateTrainer, GrowthManager, isolated_candidate_rng
 from moe.model import TARGET_TYPES, ContinualMethaneMoE, MoELoss, physical_response_loss, task_mask
-from moe.training import AnchorReservoir, _set_training_temperature, _settings, _teacher_snapshot, _teacher_state, run_epoch
+from moe.training import AnchorReservoir, _device_and_amp, _set_training_temperature, _settings, _teacher_snapshot, _teacher_state, run_epoch
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +47,12 @@ def encoder_fixture(path=""):
                   "preprocessing_version": "test", "sampling": {}, "drivers": driver_inventory(registry) if path else {},
                   "model_config": {"latent_dim": 128}}
     return EnvironmentalEmbedding(encoder, {}, provenance)
+
+
+def test_checkpoint_precision_names_are_accepted():
+    for saved, expected in (("bfloat16", torch.bfloat16), ("float16", torch.float16), ("fp32", None)):
+        device, dtype = _device_and_amp({"device": "cpu", "mixed_precision": saved})
+        assert device.type == "cpu" and dtype == expected
 
 
 def test_forward_mask_and_backward():
@@ -211,6 +217,9 @@ def test_checkpoint_after_growth(tmp_path):
                     optimizer=optimizer, growth=growth, progress={"epoch": 1})
     payload = load_checkpoint(path)
     restored = restore_model(payload).eval()
+    assert payload["expert_count"] == 5
+    assert payload["expert_ids"][-1] == "expert_0004"
+    assert payload["expert_lineage"]["expert_0004"] == "expert_0000"
     restore_encoder(deepcopy(encoder), payload)
     assert restored.num_experts == 5 and restored.metadata() == model.metadata()
     assert restored.signatures.anchor_metadata == model.signatures.anchor_metadata
@@ -235,17 +244,36 @@ def test_candidate_training_and_growth_decisions():
     model = small_model().eval()
     latent = torch.randn(8, 128)
     batch = batch_for(latent)
+    batch["target"] = torch.tensor([20.0] * 4 + [0.0] * 4)
+    batch["query"] = [QuerySpec(40, -90, f"2020-{1 + index % 2:02d}-01",
+                                f"2020-{1 + index % 2:02d}-02") for index in range(8)]
+    batch["site_id"] = [f"site-{index % 2}" for index in range(8)]
+    batch["product"] = ["test"] * 8
     criterion = MoELoss()
+    model.signatures.update(latent, model(latent)["routing"], task_mask(batch))
     original = deepcopy(model.state_dict())
     manager = GrowthManager(min_samples=4, min_validation_samples=4, min_replay_samples=4,
-                            persistence=2, distance_threshold=0.0, loss_threshold=0.0)
-    assert not manager.observe(model, model(latent), batch, criterion)["triggered"]
-    proposed = manager.observe(model, model(latent), batch, criterion)
-    assert proposed["triggered"] and proposed["old_loss"] > 0
-    assert len(proposed["latent_distances"]) == len(proposed["response_losses"]) == 4
-
+                            warmup_steps=1, monitoring_interval_steps=1, plateau_window=2,
+                            cooldown_steps=2, min_relative_improvement=0.01, monitor_only=False,
+                            min_effect_size=0.01, complexity_penalty=0.0,
+                            max_historical_degradation=0.1, min_improved_fraction=0.5)
+    assert manager.monitor(0, 1.0, 8, model.num_experts)["status"] == "warming_up"
+    assert not manager.monitor(1, 1.0, 8, model.num_experts)["triggered"]
+    assert not manager.monitor(2, 1.0, 8, model.num_experts)["triggered"]
+    monitor = manager.monitor(3, 1.0, 8, model.num_experts)
+    assert monitor["triggered"] and monitor["streak"] == 2
+    proposed = manager.propose(model, model(latent), batch, criterion, step=3, monitor_event=monitor)
+    assert proposed["ready"] and proposed["hard_samples"] >= 4
+    assert proposed["time_periods"] == 2 and proposed["contexts"] == 2
     parent = proposed["parent"]
-    candidate = CandidateTrainer(model, parent, expert_id=proposed["candidate_id"])
+    candidates = {mode: CandidateTrainer(model, parent, expert_id=proposed["candidate_id"], mode=mode)
+                  for mode in ("router_only", "fixed_k", "fixed_k_continued", "growing_k")}
+    candidate = candidates["growing_k"]
+    assert candidates["router_only"].trainable_parameter_count < candidates["fixed_k"].trainable_parameter_count
+    assert candidates["fixed_k"].trainable_parameter_count < candidates["fixed_k_continued"].trainable_parameter_count
+    assert candidate.parameter_delta > 0
+    torch.testing.assert_close(candidate.model(latent)["emission"], model(latent)["emission"], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(candidate.model(latent)["uptake"], model(latent)["uptake"], atol=1e-6, rtol=1e-6)
     child = candidate.index
     before = candidate.model.experts[child][0].weight.detach().clone()
     parent_before = candidate.model.experts[parent][0].weight.detach().clone()
@@ -257,23 +285,50 @@ def test_candidate_training_and_growth_decisions():
     assert not torch.equal(candidate.model.experts[child][0].weight, before)
     assert torch.equal(candidate.model.experts[parent][0].weight, parent_before)
     assert candidate.model.experts[parent][0].weight.grad is None
+    def metrics(loss, experts=4):
+        row = {"samples": 8, "normalized_mse": loss}
+        return {"samples": 8, "weighted_normalized_mse": loss, "by_task": {"emission": row},
+                "by_product": {"test": row}, "by_source": {"test": {"emission": row}},
+                "expert_weights": {"emission": [1 / experts] * experts}}
 
-    selected, pending = manager.decide(model, candidate, new_count=3, replay_count=8, proposal=proposed)
-    assert selected is model and pending["status"] == "pending_insufficient_data"
-    selected, rejected = manager.decide(model, candidate, new_count=8, replay_count=8,
-                                        new_old_loss=1.0, new_candidate_loss=0.5,
-                                        replay_old_loss=1.0, replay_candidate_loss=1.1, proposal=proposed)
+    target = {"live": metrics(1.0), "router_only": metrics(0.9),
+              "fixed_k": metrics(0.8), "fixed_k_continued": metrics(0.7),
+              "growing_k": metrics(0.5, 5)}
+    history = {mode: metrics(1.0) for mode in target}
+    reports = {mode: {"optimizer_steps": 1, "samples": 8, "seconds": 1.0, "member_sha256": "same",
+                      "skipped_nonfinite_gradients": 0} for mode in candidates}
+    history["growing_k"] = metrics(1.2, 5)
+    selected, rejected = manager.decide_comparison(
+        model, candidates, target, history, proposal=proposed, training_reports=reports,
+        paired_improvement={"samples": 8, "improved_samples": 7, "median_gain": 0.2,
+                            "by_task": {"emission": {"samples": 8, "improved_samples": 7}}}, step=3)
     assert selected is model and rejected["status"] == "rejected"
+    assert "historical_degradation:task:emission" in rejected["reasons"]
     torch.testing.assert_close(model.state_dict(), original)
-    selected, accepted = manager.decide(model, candidate, new_count=8, replay_count=8,
-                                        new_old_loss=1.0, new_candidate_loss=0.5,
-                                        replay_old_loss=1.0, replay_candidate_loss=0.9, proposal=proposed)
+    history["growing_k"] = metrics(0.9, 5)
+    selected, accepted = manager.decide_comparison(
+        model, candidates, target, history, proposal=proposed, training_reports=reports,
+        paired_improvement={"samples": 8, "improved_samples": 7, "median_gain": 0.2,
+                            "by_task": {"emission": {"samples": 8, "improved_samples": 7}}}, step=5)
     assert selected is candidate.model and accepted["status"] == "accepted"
     assert selected.expert_records[child]["parent_expert_id"] == model.expert_records[parent]["expert_id"]
     assert selected.num_experts == 5 and selected.experts[parent][0].weight.requires_grad
     restored = GrowthManager()
     restored.load_state_dict(manager.state_dict())
     assert restored.history == manager.history
+    assert restored.cooldown_until == 7
+
+
+def test_candidate_rng_isolation():
+    before = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    with isolated_candidate_rng(torch.device("cpu"), 67):
+        random.random()
+        np.random.rand()
+        torch.rand(2)
+    after = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    assert before[0] == after[0]
+    assert np.array_equal(before[1][1], after[1][1])
+    assert torch.equal(before[2], after[2])
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
@@ -455,7 +510,7 @@ def test_stage_options_and_checkpoint_format(tmp_path):
         assert model.router.temperature == expected
     legacy = tmp_path / "old.pt"
     torch.save({"format_version": 1}, legacy)
-    with pytest.raises(ValueError, match="Task 1 split manifests"):
+    with pytest.raises(ValueError, match="feature provider"):
         load_checkpoint(legacy)
 
 
