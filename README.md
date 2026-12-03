@@ -129,6 +129,31 @@ done
 
 命令需要相应产品的完整已有 Raw 缓存。重建只读取 Training 和 Validation 的缓存，默认 FP32、最多 100 轮、耐心值 10，可用 `pretrain-raw --epochs` 调整预算。预训练结果位于 `baseline/runs/temporal-v1/raw_autoencoder/<product>/reconstruction/seed-42/`，其中 `best.pt` 保存选中的 Encoder，`reconstruction.json` 保存完整 Validation 的各组误差、Effective Rank 和 64 个协方差特征值。甲烷训练沿用原固定特征配置的 100 轮上限、耐心值 5 和 seed 42，保存每轮 `metrics.jsonl`、`best.pt` 及 `testing.json`。后者含原单位指标、参数数目、Training 与 Validation 耗时。
 
+### Physics-guided Environmental Embedding Ablation
+
+`raw_physics.enabled` 或 `pretrain-raw --physics` 在 Raw AE 的 64 维 Encoder 后接一个 `Linear(64, 5)`。五个 target 分别为孔隙度、充气孔隙度、WFPS、粗孔隙因子和气体扩散因子。粗孔隙因子采用 TEM C3，扩散因子采用 MeMo 13–16 的土壤项，五项均为无量纲物理 proxy。[TEM](https://doi.org/10.1029/2004GB002239) · [MeMo](https://doi.org/10.5194/gmd-11-2009-2018)。
+
+先在 Raw103D 的 Query 空间支持和 current 窗口内聚合 SoilGrids 0–5 cm 的 BD、Clay、Sand、Silt 和 ERA5 0–7 cm 的 SM，再用聚合后的值求 proxy。非线性 target 因此使用聚合驱动近似。Gather 提供独立有效性并逐值核对 Raw103D 反标准化。计算优先用反标准化值，缓存量化跨越物理有效性边界时采用 Gather 聚合值。默认截断 `[-0.001, 0)` 内的 SM，低于阈值或超过孔隙度时只屏蔽依赖水气分布的 target。`audit-physics` 输出逐项统计、异常计数、反标准化误差与干燥、湿润和近饱和示例。
+
+标准化只使用预训练 Training 各 target 的有效值。预训练按每项有效元素取 MSE，再对有观测的 target 等权平均。重建和物理损失各占 0.5，无有效 target 的 batch 使用完整重建损失。完整 Validation 上的加权损失选出 `best.pt` 并导出冻结 Encoder，`last.pt` 保留完整模型和优化器。`metrics.jsonl` 记录两个损失、加权损失和定期采样的 Encoder 梯度范数。预训练只需要环境输入和固定成员标识。
+
+六组下游共用 Task 6C 的 MLP、完整 Temporal Manifest、seed 42 和 Validation MSE 选型。`raw_plus_physics` 用对应 Training 均值填充缺失 target，标准化后填充值为 0。两组 embedding-only 各 64 维，和 Raw103D 拼接后为 167 维，直接拼接 Physics5D 为 108 维。
+
+复跑时从 `baseline/configs/temporal.yaml` 复制运行配置，将 `output_dir` 设为新目录并设 `reuse_existing_raw_cache: true`。本轮使用的配置和产物在 `baseline/runs/physics-ablation-v1/`。
+
+```bash
+config=/tmp/physics-ablation.yaml
+for product in fluxnet chamber; do
+  python -m baseline.train --config "$config" audit-physics --product "$product" --split all
+  python -m baseline.train --config "$config" pretrain-raw --product "$product" --no-physics
+  python -m baseline.train --config "$config" pretrain-raw --product "$product" --physics
+  for experiment in raw raw_autoencoder raw_plus_autoencoder raw_plus_physics physics_autoencoder raw_plus_physics_autoencoder; do
+    python -m baseline.train --config "$config" train --experiment "$experiment" --product "$product"
+    python -m baseline.train --config "$config" test --experiment "$experiment" --product "$product"
+  done
+done
+```
+
 ### 短跑和性能基准
 
 ```bash

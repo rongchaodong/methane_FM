@@ -75,3 +75,10 @@
 - 新增专家的最大梯度范数和参数变化为 0.052979、0.012020。已有专家、Router 分支和 Shared Predictor 在候选内冻结。拒绝时 Live 模型、optimizer、Signature、Expert ID 与 RNG 逐位一致。两个任务的父子路由质量误差最大 `5.96e-8`。接纳现在保存同一步的适配前快照及 birth checkpoint。从 birth 恢复到第 17 步与连续模型和 optimizer 逐位一致。
 - `moe.analysis` 提供统一物理归因、分片地图、两种 Signature、固定锚点与响应指纹、实名驱动敏感性、两种专家移除和 Growth History。地图使用明确的空间与 UTC 窗口支持，时间聚合按有效真实日数。特征缓存按完整 Query 与预处理身份核对。固定 Validation 专家移除采用按产品和任务池化物理指标。
 - 示例目录为 `moe/runs/task4-example`。Raw 地图的 48 格中有 27 格获得有效两个月预测。54 条精确键缓存复读与在线输出一致。MeMo 原生 Query 复用既有缓存并对有效缺键生成所需特征。96 个真实 Anchor 覆盖 22 个区域和四季。真实历史 JEPA 64 维冻结特征与 K=1 地图通过验收。Raw K=4、K=5 的 FP32 CPU/CUDA 最终预测最大差为 `1.53e-5` mg CH₄ m⁻² d⁻¹，CUDA BF16 验证过单批 4,096 条。完整回归 **134 passed**。命令、样例和解释边界见 `moe/README.md`。
+
+## Physics-guided Environmental Embedding Ablation（2026-12-02）
+
+- Task 6C Raw AE 可选 64→5 线性 Physics Head。五个 target 由同一 Query 的聚合驱动计算，独立 mask 由 Gather 提供。现有 FP16 Raw 缓存的五列反标准化在 FLUXNET 和 Chamber 的 46,754 条记录中全部通过舍入核对。两产品分别有 308 和 5 条因缓存舍入跨越物理边界而采用 Gather 值。预训练目标尺度只由对应产品的 Training 有效值计算。
+- 两项损失等权。完整 Validation 的加权损失选出 Physics AE 的第 95 和 98 轮。FLUXNET、Chamber 最初的 Encoder 物理梯度范数分别为同期重建梯度的 10.90 和 12.73 倍，全程采样中位数为 2.59 和 1.74。验证 Effective Rank 从 Vanilla 的 9.35 和 16.65 降至 5.88 和 7.76。
+- RTX 5000 Ada CUDA 短跑验证了全掩码 batch、Training-only 标准化、两路 Encoder 梯度、逐位一致的续训和冻结 embedding 提取。六种下游输入均通过短跑，完整回归 **138 passed**。MeMo 的 16 条真实缓存行通过 Query 键、Gather 和目标对齐检查。
+- FLUXNET 和 Chamber 共 12 组正式 CUDA BF16 下游测试已完成。Raw MLP 和 Vanilla AE 指标精确复现 Task 6C。FLUXNET 的 embedding-only RMSE 从 95.511 降至 79.563，拼接 Raw 后从 82.915 降至 81.183。Chamber 的 embedding-only RMSE 为 0.88433 和 0.88372，拼接 Raw 后从 0.85484 降至 0.83523。直接拼接 Physics5D 的 RMSE 为 87.498 和 0.85704。独立配置、各轮日志、权重和完整指标见 `baseline/runs/physics-ablation-v1/`。

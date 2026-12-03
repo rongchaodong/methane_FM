@@ -11,7 +11,9 @@ import torch
 
 from baseline.features import RawDrivers, feature_source
 from baseline.manifests import (_daily_selection, _source_mask, digest, load_manifest, partitions)
-from baseline.raw_ablation import (RawAutoencoder, fit_raw_autoencoder, group_mse, parameter_matched_mlp,
+from baseline.physics import (_verified_drivers, masked_physics_errors, mean_physics_error, physics_targets,
+                              standardize_physics)
+from baseline.raw_ablation import (RawAutoencoder, _reconstruction_epoch, fit_raw_autoencoder, group_mse, parameter_matched_mlp,
                                    reconstruction_directory)
 from baseline.train import RegressionMetrics, RegressionRun, fit, make_loader, test as evaluate_best
 from encoding.gather import GatheredSequence
@@ -83,6 +85,85 @@ def test_raw_autoencoder_uses_linear_embeddings_and_equal_group_weights():
     errors.zero_()
     errors[:, 90:94] = 1
     assert group_mse(errors, targets).mean().item() == pytest.approx(0.2)
+
+
+def test_physics_targets_formulas_and_independent_validity():
+    drivers = np.tile([132.5, 200, 500, 300, .25], (12, 1))
+    drivers[:7, -1] = [0, .25, .49, .5, .501, -.001, -.0011]
+    drivers[10, 0] = 265
+    drivers[11, -1] = np.inf
+    present = np.ones_like(drivers, dtype=bool)
+    present[7, 2] = present[8, 1] = present[9, -1] = False
+    targets, valid, flags = physics_targets(drivers, present)
+    b = 15.9 * .2 + 2.91
+    expected_diffusion = .5 ** (4 / 3) * .5 ** (1.5 + 3 / b)
+    assert targets[1] == pytest.approx([.5, .25, .5, .313, expected_diffusion])
+    np.testing.assert_allclose(targets[:4, 2], [0, .5, .98, 1])
+    assert np.all(np.diff(targets[:4, 4]) < 0) and targets[3, 4] == 0
+    np.testing.assert_array_equal(targets[5], targets[0])
+    assert flags["sm_negative_noise_clipped"].nonzero()[0].tolist() == [5]
+    assert flags["sm_below_negative_tolerance"].nonzero()[0].tolist() == [6]
+    assert flags["sm_above_porosity"].nonzero()[0].tolist() == [4]
+    assert valid[4:].tolist() == [
+        [True, False, False, True, False], [True] * 5, [True, False, False, True, False],
+        [True, True, True, False, True], [True, True, True, False, False],
+        [True, False, False, True, False], [False, False, False, True, False],
+        [True, False, False, True, False],
+    ]
+    assert np.isfinite(targets).all() and np.all(targets[~valid] == 0)
+
+
+def test_physics_normalization_mean_fill_and_equal_target_loss():
+    values = np.array([[.5, .3, 1], [.6, np.nan, 0]])
+    valid = np.isfinite(values)
+    normalization = {"mean": [.4, .2, 0], "std": [.1, .05, 1], "count": [4, 2, 0]}
+    scaled, used = standardize_physics(values, valid, normalization)
+    torch.testing.assert_close(scaled, torch.tensor([[1., 2., 0.], [2., 0., 0.]]))
+    assert used.tolist() == [[True, True, False], [True, False, False]]
+    predictions = torch.zeros_like(scaled, requires_grad=True)
+    errors, counts = masked_physics_errors(predictions, scaled.masked_fill(~used, torch.nan), used)
+    assert counts.tolist() == [2, 1, 0]
+    loss = mean_physics_error(errors, counts)
+    assert loss.item() == pytest.approx(((1 + 4) / 2 + 4) / 2)
+    loss.backward()
+    torch.testing.assert_close(predictions.grad, torch.tensor([[-.5, -2., 0.], [-1., 0., 0.]]))
+
+
+def test_physics_cache_zero_uses_gather_validity(monkeypatch):
+    means = np.array([115., 230., 440., 280., .25])
+    scales = np.array([30., 100., 180., 120., .15])
+    gathered = np.stack((means, np.full(5, np.nan)))
+    monkeypatch.setattr("baseline.physics._gathered_means", lambda *_: gathered)
+    cached = np.zeros((2, 5), dtype=np.float32)
+    inverted, present, _ = _verified_drivers(None, ["present", "absent"], cached, means, scales, np.float16)
+    np.testing.assert_array_equal(inverted[0], inverted[1])
+    assert present.tolist() == [[True] * 5, [False] * 5]
+    _, valid, _ = physics_targets(inverted, present)
+    assert valid.tolist() == present.tolist()
+    cached[0, 0] = 1
+    with pytest.raises(ValueError, match="Raw cache and Gather disagree for Bd"):
+        _verified_drivers(None, ["present", "absent"], cached, means, scales, np.float16)
+
+
+def test_physics_empty_batch_uses_only_reconstruction():
+    model = RawAutoencoder(physics=True)
+    optimizer = torch.optim.AdamW(model.parameters())
+    inputs, targets = torch.randn(4, 103), torch.randn(4, 5)
+    device = torch.device("cpu")
+    norms = []
+    paired = _reconstruction_epoch(model, [(inputs, targets, torch.ones_like(targets, dtype=torch.bool))], device,
+                                   len(inputs), optimizer, gradient_log=norms.append)
+    assert isinstance(model.physics_head, torch.nn.Linear)
+    assert paired["weighted_loss"] == .5 * (paired["reconstruction_loss"] + paired["physics_loss"])
+    assert min(norms[0][name] for name in ("reconstruction_gradient_norm", "physics_gradient_norm")) > 0
+    head = weights_fingerprint(model.physics_head.state_dict())
+    encoder = weights_fingerprint(model.encoder.state_dict())
+    empty = _reconstruction_epoch(model, [(inputs, targets, torch.zeros_like(targets, dtype=torch.bool))], device,
+                                   len(inputs), optimizer)
+    assert empty["weighted_loss"] == empty["reconstruction_loss"] and empty["physics_loss"] is None
+    assert empty["batches_without_physics"] == 1
+    assert head == weights_fingerprint(model.physics_head.state_dict())
+    assert encoder != weights_fingerprint(model.encoder.state_dict())
 
 
 def test_parameter_matched_dense_model_uses_raw_features_and_moe_budget():

@@ -48,6 +48,10 @@ frozen:
 raw_reconstruction:
   max_epochs: 100
   early_stopping_patience: 10
+raw_physics:
+  enabled: false
+  sm_negative_tolerance: 0.001
+  gradient_every_batches: 20
 end_to_end:
   training_batch_size: 32
   validation_batch_size: 128

@@ -26,7 +26,9 @@ from moe.data import ADAPTERS, DATA_QUERY_VERSION, MoEDatasetAdapter, ShardBatch
 from .features import (EXPERIMENTS, GATHER_MODE, BaselineCachePreparation, EndToEndRegressor, MethaneMLP, RawDrivers,
                        environment_config, feature_source)
 from .manifests import digest, label_statistics, load_manifest, partitions, prepare_manifests
-from .raw_ablation import (EMBEDDING_DIM, RAW_ABLATIONS, fit_raw_autoencoder, load_raw_encoder, open_raw_cache,
+from .physics import PHYSICS_DIM, physics_normalization
+from .raw_ablation import (EMBEDDING_DIM, PHYSICS_AUTOENCODERS, RAW_ABLATIONS, RAW_AUTOENCODERS, RAW_DIM,
+                           audit_raw_physics, cached_physics, fit_raw_autoencoder, load_raw_encoder, open_raw_cache,
                            parameter_matched_mlp, raw_encoder)
 
 
@@ -129,9 +131,9 @@ class RegressionDataset(MoEDatasetAdapter):
 
 
 class RegressionCollator:
-    def __init__(self, registry, sampling, options, *, raw=None, cache=None):
+    def __init__(self, registry, sampling, options, *, raw=None, cache=None, physics=None):
         self.registry, self.sampling, self.options = registry, sampling, options
-        self.raw, self.cache = raw, cache
+        self.raw, self.cache, self.physics = raw, cache, physics
         self.gatherer = None
         self.environment = EnvironmentalCollator(registry)
 
@@ -141,6 +143,10 @@ class RegressionCollator:
             if any(vector is None for vector in vectors):
                 raise ValueError("A baseline manifest member has an absent fixed feature")
             inputs = torch.stack(vectors)
+            if self.physics is not None:
+                split, normalization = self.physics
+                physics, _ = split.read([key for _, key in self.cache.keys(rows)], normalization)
+                inputs = torch.cat((inputs, physics), dim=-1)
         else:
             if self.gatherer is None:
                 self.gatherer = make_gatherer(self.registry, self.sampling, self.options)
@@ -253,6 +259,7 @@ class RegressionRun:
         if self.stats["count"] != self.counts["train"]:
             raise ValueError("Target normalization and Training member count differ")
         self.feature = self.raw_cache = None
+        self.physics_splits = {}
         if experiment == "end_to_end":
             with torch.random.fork_rng(devices=[]):
                 encoder = build_encoder(self.registry, architecture)
@@ -263,11 +270,20 @@ class RegressionRun:
         elif experiment in RAW_ABLATIONS:
             self.raw_cache = open_raw_cache(config, manifest, product, self.registry, self.sampling)
             source = {"kind": experiment, "raw_cache_sha256": self.raw_cache.identity}
-            if experiment == "raw_autoencoder":
+            if experiment in RAW_AUTOENCODERS:
                 with torch.random.fork_rng(devices=[]):
-                    self.feature, selected = load_raw_encoder(config, product, self.seed, self.raw_cache.identity)
-                self.model = MethaneMLP(EMBEDDING_DIM)
+                    self.feature, selected = load_raw_encoder(config, product, self.seed, self.raw_cache.identity,
+                                                              physics=experiment in PHYSICS_AUTOENCODERS)
+                width = EMBEDDING_DIM + (RAW_DIM if experiment.startswith("raw_plus_") else 0)
+                self.model = MethaneMLP(width)
                 source.update(weights_sha256=selected["weights_sha256"], reconstruction_best=selected)
+            elif experiment == "raw_plus_physics":
+                physics = {role: self._physics_split(role) for role in ROLES[:2]}
+                self.physics_scale = physics_normalization(physics["train"])
+                self.model = MethaneMLP(RAW_DIM + PHYSICS_DIM)
+                source["physics"] = {"definition": physics["train"].audit["definition"],
+                                     "normalization": self.physics_scale,
+                                     "feature_sha256": {role: split.audit["content_sha256"] for role, split in physics.items()}}
             elif experiment == "raw_deep_mlp":
                 self.model = nn.Sequential(raw_encoder(), nn.GELU(), MethaneMLP(EMBEDDING_DIM))
             else:
@@ -317,12 +333,20 @@ class RegressionRun:
             total += sum(p.numel() for p in self.feature.parameters())
         self.parameters = {"trainable_parameters": trainable, "total_parameters": total}
 
-    def collator(self):
+    def _physics_split(self, role):
+        if role not in self.physics_splits:
+            split = self.manifest["products"][self.product]["splits"][role]
+            self.physics_splits[role] = cached_physics(self.config, self.product, role, split, self.raw_cache,
+                                                      self.registry, self.sampling)
+        return self.physics_splits[role]
+
+    def collator(self, role="train"):
         cache = self.raw_cache
         if cache is None and self.mode == "cached":
             cache = EmbeddingCache(self.cache_config, self.feature.provenance)
         raw = self.feature if isinstance(self.feature, RawDrivers) else None
-        return RegressionCollator(self.registry, self.sampling, self.options, raw=raw, cache=cache)
+        physics = (self._physics_split(role), self.physics_scale) if self.experiment == "raw_plus_physics" else None
+        return RegressionCollator(self.registry, self.sampling, self.options, raw=raw, cache=cache, physics=physics)
 
     def loader(self, role, collator, epoch=0, offset=0, *, size=None, workers=None, part=None):
         size = size or self.options[{"train": "training_batch_size", "validation": "validation_batch_size",
@@ -336,8 +360,9 @@ class RegressionRun:
 
     def predict(self, batch):
         inputs = batch["inputs"]
-        if self.experiment == "raw_autoencoder":
-            inputs = self.feature(inputs)
+        if self.experiment in RAW_AUTOENCODERS:
+            embeddings = self.feature(inputs)
+            inputs = torch.cat((inputs, embeddings), dim=-1) if self.experiment.startswith("raw_plus_") else embeddings
         elif self.mode == "online" and self.feature is not None and not isinstance(self.feature, RawDrivers):
             precision = self.cache_config["cache_export"]["precision"]
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
@@ -387,7 +412,7 @@ def _memory(device):
 
 
 def evaluate(run, role, *, progress=None):
-    with closing(run.collator()) as collator:
+    with closing(run.collator(role)) as collator:
         loader = run.loader(role, collator)
         metrics = RegressionMetrics(run.device, run.stats)
         started = perf_counter()
@@ -558,6 +583,11 @@ def main(argv=None):
     pretrain.add_argument("--training-seed", type=int)
     pretrain.add_argument("--epochs", type=int)
     pretrain.add_argument("--resume", action="store_true")
+    pretrain.add_argument("--physics", action=argparse.BooleanOptionalAction, default=None,
+                          help="Fit with a linear soil physics head and a masked auxiliary loss")
+    audit = commands.add_parser("audit-physics", help="Verify Raw103D inversion and report masked physics targets")
+    audit.add_argument("--product", required=True, choices=tuple(ADAPTERS))
+    audit.add_argument("--split", choices=(*ROLES, "fit", "all"), default="fit")
     for name in ("cache", "train", "test", "summarize"):
         command = commands.add_parser(name)
         command.add_argument("--experiment", required=True, choices=EXPERIMENTS if name == "cache" else EXPERIMENTS + RAW_ABLATIONS)
@@ -578,8 +608,12 @@ def main(argv=None):
     config = load_config(args.config)
     if args.action == "pretrain-raw":
         report = fit_raw_autoencoder(config, args.product, training_seed=args.training_seed, device=args.device,
-                                    epochs=args.epochs, resume=args.resume)
+                                    epochs=args.epochs, resume=args.resume, physics=args.physics)
         print(json.dumps(report, indent=2, allow_nan=False))
+        return
+    if args.action == "audit-physics":
+        roles = ROLES if args.split == "all" else ROLES[:2] if args.split == "fit" else (args.split,)
+        print(json.dumps(audit_raw_physics(config, args.product, roles), indent=2, allow_nan=False))
         return
     if args.action == "prepare":
         destination = Path(config["manifest_dir"])
