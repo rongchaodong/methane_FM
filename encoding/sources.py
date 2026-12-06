@@ -98,6 +98,17 @@ def _axis_indices(coordinates, bounds, center, width, spacing, selection, longit
     return np.flatnonzero((east > lower) & (west < upper))
 
 
+def containing_cells(bounds, points, longitude=False):
+    """Vectorized counterpart to the native point selection in _axis_indices."""
+    order = np.argsort(bounds[:, 0])
+    lower, upper = bounds[order].T
+    if longitude:
+        points = lower[0] + (points - lower[0]) % 360
+    index = np.searchsorted(lower, points, side="right") - 1
+    valid = (index >= 0) & ((points < upper[index]) | ((index == len(order) - 1) & (points == upper[index])))
+    return order[index], valid
+
+
 def _periods(start, end, frequency):
     if frequency == "static":
         return [None], [None]

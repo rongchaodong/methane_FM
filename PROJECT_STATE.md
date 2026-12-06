@@ -1,6 +1,17 @@
 # 项目状态
 
-当前 Temporal Baseline 入口与运行结果见 Task 6B 和 Task 6C。较早条目记录当时的实现和结果。
+当前工作重点为 Task 1 全球 5 km 环境数据。Global Query AE、JEPA、Response Signature 和 MoE 的后续开发暂停。既有 Temporal Baseline 入口和结果见 Task 6B、Task 6C 及后续历史记录。
+
+## Task 1 全球 5 km 环境数据（2026-12-02–03）
+
+- 5,045,863 个六驱动共同有效的 SoilGrids 像元构成环境样本空间，引用 245,724 个 ERA5 格和 65,018 个粗静态格。8,359 个有效土壤格心落在 IGH 定义域外，保留原生土壤值和明确的映射状态。历史 `clelev` 掩膜仅用于覆盖对照。
+- Point 和 Temporal 共用一份 NetCDF4。ERA5 在原生格上保留 1979–2025 的 17,167 个 Gregorian 日，年度表保留 47 条原始记录并按已结束自然年读取。`clelev` 和年度气体的来源及 Registry 缺少单位标记，原值保留。Physics 接口沿用 baseline 的计算，并广播静态目标、逐日应用 SM。
+- 真实布局面板在 12 组 chunk/压缩组合中选择 `[32, 366, 5]`、无压缩。生成支持时间块校验、暂停和恢复。可复现的构建、数据访问和基准命令见根 README。
+- 正式文件已发布至 `/common/users/rd1281/methane_data/environment/global_environment_5km_v1.nc`，89.25 GB。实际预处理 26 分 43 秒，47 个时间块经历两次检查点恢复。manifest 含 247 份源文件身份与全部 17 个驱动统计。
+- 审计通过 10,653 个像元日与原始 17 驱动的逐变量比对、47 块完整载荷校验、四条 IGH 分界线检查，以及 14,784 个像元日的 Point/Sequence 和逐日 Physics 一致性检查。仓库回归 140 项通过、2 项跳过。
+- 正式 NetCDF 使用 4 个 worker、batch 128 的首次/复读吞吐为 Point 2,256/16,890 样本每秒、完整自然年 1,203/10,525 序列每秒、固定 365 天 1,160/10,270 序列每秒。完整配置、时间外推和对照保存在同目录 benchmark。
+
+## 既有工作
 
 - 已完成 ERA5 Daily 下载与单位转换脚本，属于数据准备的第一步；入口及命令见 README。下载器支持 `--variable` 指定单变量；仅在启动时检查完成状态，并发任务需按年份或变量错开。
 - 关键约定：1979–2025、UTC 逐日，每次请求一个变量的一整年，顺序下载；`tp` 用 Sum，其余用 Mean。保留原始 0.25° 格点；PREC 仅乘 1000，VAPR 保持原 Magnus 公式。

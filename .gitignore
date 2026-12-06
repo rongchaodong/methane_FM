@@ -229,3 +229,14 @@ __marimo__/
 .vscode/
 Drivers/
 log/
+
+# Environmental NetCDF, resumable work files, and local data artifacts.
+*.nc
+*.nc.partial
+*.nc.partial.schema
+*.nc.lock
+.environment-benchmark-*/
+global_environment_5km_*.progress.json
+global_environment_5km_*.manifest.json
+global_environment_5km_*.audit.json
+global_environment_5km_*.benchmark.json

@@ -13,7 +13,7 @@ import netCDF4
 import numpy as np
 
 from .dataset import FUTURE_DAYS
-from .sources import AnnualGlobalDataSource, build_data_sources, driver_inventory
+from .sources import AnnualGlobalDataSource, build_data_sources, containing_cells as _axis_cells, driver_inventory
 from .specs import QUERY_VERSION, QuerySpec, as_datetime, normalize_longitude
 
 
@@ -35,16 +35,6 @@ def _subcell_ids(points):
     rows = np.minimum(((points[:, 0] + 90) * SUBDIVISIONS).astype(int), 180 * SUBDIVISIONS - 1)
     cols = ((normalize_longitude(points[:, 1]) + 180) * SUBDIVISIONS).astype(int) % GRID_WIDTH
     return rows * GRID_WIDTH + cols
-
-
-def _axis_cells(bounds, points, longitude=False):
-    order = np.argsort(bounds[:, 0])
-    lower, upper = bounds[order].T
-    if longitude:
-        points = lower[0] + (points - lower[0]) % 360
-    index = np.searchsorted(lower, points, side="right") - 1
-    valid = (index >= 0) & ((points < upper[index]) | ((index == len(order) - 1) & (points == upper[index])))
-    return order[index], valid
 
 
 def _native_plane(source, driver, date=None):

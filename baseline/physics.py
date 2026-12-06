@@ -38,9 +38,16 @@ def physics_definition(config, cache):
 
 def physics_targets(drivers, present, sm_negative_tolerance=.001):
     """Evaluate only each target's physical domain, leaving masked values at zero."""
-    bd_raw, clay_raw, sand_raw, silt_raw, sm = drivers.T
+    return daily_physics_targets(drivers[..., :4], present[..., :4], drivers[..., 4], present[..., 4],
+                                 sm_negative_tolerance)
+
+
+def daily_physics_targets(soil, soil_present, sm, sm_present, sm_negative_tolerance=.001):
+    """Broadcast static soil state over a broadcast-compatible daily moisture array."""
+    bd_raw, clay_raw, sand_raw, silt_raw = np.moveaxis(soil, -1, 0)
     bd, clay, sand, silt = bd_raw / 100, clay_raw / 1000, sand_raw / 1000, silt_raw / 1000
-    has_bd, has_clay, has_sand, has_silt, has_sm = (present & np.isfinite(drivers)).T
+    has_bd, has_clay, has_sand, has_silt = np.moveaxis(soil_present & np.isfinite(soil), -1, 0)
+    has_sm = sm_present & np.isfinite(sm)
     valid_bd = has_bd & (bd > 0) & (bd < 2.65)
     valid_clay = has_clay & (clay >= 0) & (clay <= 1)
     valid_sand = has_sand & (sand >= 0) & (sand <= 1)
@@ -52,18 +59,26 @@ def physics_targets(drivers, present, sm_negative_tolerance=.001):
     water = valid_bd & has_sm & ~negative & ~above_porosity
     texture = valid_clay & valid_sand & valid_silt
     diffusion = water & valid_clay
-    valid = np.column_stack((valid_bd, water, water, texture, diffusion))
+    shape = water.shape
+    valid = np.stack((np.broadcast_to(valid_bd, shape), water, water, np.broadcast_to(texture, shape), diffusion), axis=-1)
     effective_sm = np.maximum(sm, 0)
     values = np.zeros(valid.shape, dtype=np.float64)
-    values[valid_bd, 0] = porosity[valid_bd]
-    values[water, 1] = porosity[water] - effective_sm[water]
-    values[water, 2] = effective_sm[water] / porosity[water]
-    values[texture, 3] = .45 * sand[texture] + .20 * silt[texture] + .14 * clay[texture]
-    b = 15.9 * clay[diffusion] + 2.91
-    values[diffusion, 4] = porosity[diffusion] ** (4 / 3) * (values[diffusion, 1] / porosity[diffusion]) ** (1.5 + 3 / b)
-    anomalies = {"bd_outside_range": has_bd & ~valid_bd,
-                 "texture_outside_range": (has_clay & ~valid_clay) | (has_sand & ~valid_sand) | (has_silt & ~valid_silt),
-                 "sm_negative_noise_clipped": small_negative, "sm_below_negative_tolerance": negative,
+    values[..., 0] = np.where(valid_bd, porosity, 0)
+    coarse = np.zeros(texture.shape, dtype=bd.dtype)
+    coarse[texture] = .45 * sand[texture] + .20 * silt[texture] + .14 * clay[texture]
+    values[..., 3] = coarse
+    porosity = np.broadcast_to(porosity, shape)
+    effective_sm = np.broadcast_to(effective_sm, shape)
+    values[..., 1][water] = porosity[water] - effective_sm[water]
+    values[..., 2][water] = effective_sm[water] / porosity[water]
+    b = 15.9 * np.broadcast_to(clay, shape)[diffusion] + 2.91
+    values[..., 4][diffusion] = (porosity[diffusion] ** (4 / 3)
+                                 * (values[..., 1][diffusion] / porosity[diffusion]) ** (1.5 + 3 / b))
+    bad_texture = (has_clay & ~valid_clay) | (has_sand & ~valid_sand) | (has_silt & ~valid_silt)
+    anomalies = {"bd_outside_range": np.broadcast_to(has_bd & ~valid_bd, shape),
+                 "texture_outside_range": np.broadcast_to(bad_texture, shape),
+                 "sm_negative_noise_clipped": np.broadcast_to(small_negative, shape),
+                 "sm_below_negative_tolerance": np.broadcast_to(negative, shape),
                  "sm_above_porosity": above_porosity}
     return values, valid, anomalies
 

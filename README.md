@@ -1,6 +1,78 @@
 # methane_FM
 Foundation Model for Retrospective Global Methane Flux Estimation
 
+## Task 1 全球 5 km 环境数据
+
+`global_environment_5km_v1.nc` 是 Point 和 Temporal 数据访问共用的 NetCDF4 文件，覆盖 1979-01-01 至 2025-12-31 共 17,167 个 UTC 公历日。样本的位置以 SoilGrids 原生 5 km 像元为单位。ERA5 和 0.5° 静态数据按包含像元中心的原生格读取，时间窗左闭右开。
+
+### 文件与覆盖
+
+正式文件位于 `/common/users/rd1281/methane_data/environment/`，也可通过已有的 `data/methane_data/environment/` 路径访问。同目录的 `.manifest.json`、`.audit.json` 和 `.benchmark.json` 分别记录数据定义与输入版本、源文件校验与驱动统计、以及 I/O 实测与时间估算。
+
+本次生成的文件为 89,253,899,820 字节（89.25 GB）。47 个时间块共用时 26 分 43 秒，涵盖三次启动和两次检查点恢复。
+
+- 共同有效的 SoilGrids 像元有 5,045,863 个，引用 245,724 个 ERA5 原生格和 65,018 个粗静态原生格。`soil_id = row * 7962 + col`。文件同时保存原始投影坐标、经纬度、CRS、affine 和原生格索引。
+- 原始矩形的 23,105,724 个像元中，18,059,861 个未通过六驱动共同有效筛选。其中 17,903,450 个在六层均缺失，156,411 个只有部分层有效。矩形内可转换的格心纬度约为 55.97°S 至 82.68°N。以历史 `clelev` 掩膜对照，有 465,832 个被排除的格心仍落在有效 `clelev` 格内，北美和格陵兰的经纬分区计数见 manifest。共同有效像元中另有 61,058 个缺少有效 `clelev`，含 8,359 个落在原投影定义域外的格心。后者保留 SoilGrids 值和原生位置，ERA5 与粗静态索引为 `-1`。
+- 六个土壤连续变量按 `soil_cell` 存储。`clelev` 与三个原始整数 category ID 按 `coarse_cell` 存储。动态变量按 `[era5_cell, time, 5]` 存储，有效性使用每格每天一个字节的五个位。年度值按 `[year, 2]` 存储，按自然年结束后开始可见。1979 年逐日读取的年度值为缺失，2025 年年值保留在年度表。
+- 连续值使用原单位和 `float32`，经纬度使用 `float64`。`clelev`、`CH4_concentration` 和 `CO2_concentration` 的当前文件及 Registry 缺少单位元数据，输出单位标为 `unknown`。缺失和异常记录分别保留，统计阈值只用于审计。Registry 归一化参数保存在元数据中。
+
+### 生成、恢复和校验
+
+在仓库根目录使用现有 `fm` 环境运行。先执行小规模真实数据基准，再按 [global_environment_5km.yaml](encoding/configs/global_environment_5km.yaml) 的布局生成。`--chunk-shape 32 366 5`、`--compression-level 0` 和 `--extract-workers 5` 可覆盖生成参数。
+
+```bash
+conda activate fm
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python -m preprocessing.environment_benchmark
+python -m preprocessing.global_environment --max-slabs 1
+python -m preprocessing.global_environment
+python -m preprocessing.environment_audit --samples 10000 --all-slabs
+python -m preprocessing.environment_benchmark --existing --points 8192 --sequences 1536
+python -m pytest -q encoding/tests/test_global_environment.py
+```
+
+生成前检查文件系统空间、个人 quota 和目录写入权限。本次完整文件的含预留空间预算为 93.22 GB，目标文件系统当时有约 179 TiB 可用空间，用户已使用约 332 GiB，个人上限为 2,048 GiB。每个输出时间块在与 HDF5 chunk 对齐的边界写入，关闭并同步文件后提交独立进度。可以发送 `SIGINT` 或 `SIGTERM` 在当前块完成后暂停。继续时使用同一来源和布局，程序会核对输入身份、空间映射摘要和最后已提交块的校验和。完整文件和 manifest 发布后清除进度。
+
+验收逐值核对了 10,000 个随机像元日和 653 个边界像元日的 17 个驱动及有效性，复读验证了全部 47 个块的校验和。投影检查覆盖四条 IGH 分界线及每侧最近的实际格心，报告保存了真实格心到分界线的距离。Point、Sequence 及逐日 Physics Target 在 14,784 个像元日上逐位一致，涵盖闰日、跨年和完整自然年。仓库回归 140 项通过、2 项跳过。
+
+### Python 访问
+
+```python
+from encoding.environment import Environment, physics_for_environment
+from encoding.environment_loader import PointDataset, TemporalDataset, environment_loader
+
+path = "data/methane_data/environment/global_environment_5km_v1.nc"
+with Environment(path, cache_static=True, chunk_cache_mib=32) as env:
+    soil_id = int(env.soil_ids[0])
+    point = env.get_point(soil_id, "2000-02-29")
+    sequence = env.get_sequence(soil_id, "2000-01-01", "2001-01-01")
+    batch = env.get_sequences([soil_id, soil_id], ["1999-12-28", "2000-01-01"],
+                              ["2000-01-04", "2000-01-08"])
+    targets, valid, anomalies = physics_for_environment(batch)
+
+    points = PointDataset(env, [soil_id], ["2000-02-29"])
+    annual = TemporalDataset(env, [soil_id], "2000-01-01", "2001-01-01")
+    loader = environment_loader(annual, batch_size=128, workers=4, prefetch_factor=2,
+                                block_shuffle_size=512, seed=42)
+    first_batch = next(iter(loader))
+```
+
+整数 day ID 从文件首日开始计数，也可以传入日期。静态数据每个样本返回一次。`get_points` 和 `get_sequences` 支持批量读取，混合长度的批量序列用 `time_valid` 标记补齐部分。`physics_for_environment` 复用 `baseline/physics.py` 的公式、单位转换和阈值，并逐日使用 SM。DataLoader 复用批内原生格和窗口读取，各 worker 独立打开句柄，由文件自动识别 chunk 布局。`order="random"` 可用作随机对照，默认 `order="block"` 按实际空间与时间 chunk 分组后进行可复现打乱。
+
+### I/O 布局
+
+面板取 1999–2001 年真实数据，覆盖 173,543 个 SoilGrids 像元和 8,192 个 ERA5 原生格。对六种布局分别比较无压缩和 zlib 1，包含单点随机、块打乱、批量 Point、完整自然年和固定 365 天。在等权综合 Point 和 Temporal 的首次与重复读取吞吐下，`[32, 366, 5]` 无压缩得分最高，面板文件为 204.3 MB。该布局的 zlib 1 面板为 151.4 MB。首次读取前请求丢弃 NFS 客户端文件页缓存，第二次沿用缓存。报告分别给出 NFS 服务端读取量和返回给调用方的展开数据量。正式文件的再次测量和年度序列时间外推同样记录在 benchmark，均为数据读取性能。
+
+正式文件复测使用 batch 128、4 个 worker、32 MiB chunk cache 和 prefetch 2。表中的耗时是整轮测试耗时。首次读取的 NFS 吞吐为 603–651 MB/s，重复读取在所测窗口内命中客户端缓存。父子进程合计 PSS 约 1.36–1.40 GiB。面板同时测试了 0、2、4、8 个 worker 与 batch 32、128。
+
+| 工作负载 | 首次 / 复读样本每秒 | 首次 / 复读像元日每秒 | 首次 / 复读耗时（秒） |
+| --- | ---: | ---: | ---: |
+| 批量 Point | 2,256 / 16,890 | 2,256 / 16,890 | 3.63 / 0.49 |
+| 完整自然年（366 天） | 1,203 / 10,525 | 440,345 / 3,851,991 | 1.28 / 0.15 |
+| 固定 365 天 | 1,160 / 10,270 | 423,459 / 3,748,714 | 1.32 / 0.15 |
+
+在同一批年度内抽样的 Point 请求上，直接读取实测为首次 5,597、复读 30,894 样本每秒，先读整年再抽样为 3,877、26,647，默认使用直接读取。根据正式文件的完整自然年实测吞吐，100 万、1,000 万、5,000 万条序列的首次读取外推分别为 13.9 分钟、2.31 小时、11.54 小时，重复读取外推分别为 1.6 分钟、15.8 分钟、1.32 小时。外推沿用本次样本局部性和缓存条件。小面板外推预处理约 7.1 分钟，实际 NFS 分块写入、统计与同步使整次构建耗时 26 分 43 秒。
+
 ## ERA5 数据预处理
 
 下载 1979–2025 ERA5 Daily Statistics，每次请求一个变量的一整年，逐个顺序提交；`tp` 用 Sum，其余用 Mean。

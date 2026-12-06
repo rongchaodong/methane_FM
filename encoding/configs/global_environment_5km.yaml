@@ -1,0 +1,14 @@
+# Run from the repository root with the existing fm environment.
+registry: encoding/configs/environmental_jepa.yaml
+output: /common/users/rd1281/methane_data/environment/global_environment_5km_v1.nc
+build:
+  # Selected from the native-data benchmark. The access module reads the file's actual layout.
+  chunk_shape: [32, 366, 5]
+  compression_level: 0
+  extract_workers: 5
+loader:
+  workers: 4
+  batch_size: 128
+  chunk_cache_mib: 32
+  prefetch_factor: 2
+  block_shuffle_size: 512
