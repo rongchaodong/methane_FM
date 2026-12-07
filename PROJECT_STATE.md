@@ -1,6 +1,19 @@
 # 项目状态
 
-当前工作重点为 Task 1 全球 5 km 环境数据。Global Query AE、JEPA、Response Signature 和 MoE 的后续开发暂停。既有 Temporal Baseline 入口和结果见 Task 6B、Task 6C 及后续历史记录。
+当前工作重点为 Task 3 全球冻结 Encoder 的观测下游实验。环境预训练使用下文 Task 1 的正式 NC 和 Task 2 的四个 Encoder。旧观测基线及划分见 Task 6C。
+
+## Task 3 全球冻结 Encoder 的观测下游实验（2026-12-05）
+
+- FLUXNET 与 Chamber 沿用 Task 6C 的全部 46,754 条观测、固定 temporal split 和原标签尺度。原址点优先读 NC，缺少像元时按原坐标从 DriverRegistry 数据源读取并缓存像元年。Fallback 与 NC 共用 Task 2 的输入掩膜和归一化。Temporal 从 1 月 1 日开始，使用到 Query 结束的序列前缀。
+- NC 路径覆盖 34,398 条观测，原址 fallback 覆盖 12,356 条。测试按六个土壤驱动全有效、部分缺失、全缺失分组。FLUXNET 计数为 5,732 / 1,462 / 788，Chamber 为 1,060 / 40 / 176。共享 Raw103D 对照复用 Task 6C 的原缓存和最佳权重，CPU 在两个完整测试集上复现了原 RMSE 与 R²。
+- 自动入口为 `encoding/run_global_ae_downstream.sh`。每个 Encoder 和 seed 执行两个产品各两种输入，生成 `results.json` 和 `results.csv`。四组 Encoder 的真实 CPU 短跑覆盖两条读取路径、下游训练和结果复用。使用测试 Point Encoder 核对了完整清单上 46,754 条观测的有限 embedding，默认共用缓存已准备 217 份原址像元年。CPU 全仓回归 **154 passed、6 skipped**。 [任务入口与结果定义](README.md#task-3-全球冻结-encoder-的观测下游实验)
+
+## Task 2 全球 5 km 环境 Autoencoder（2026-12-05）
+
+- 新入口 `encoding.train_global_ae` 提供四组环境 X 预训练、轮内检查点与续跑、Frozen Encoder 导出与绘图。Temporal 每个 5 km 像元年只运行一次单向 GRU，四种固定 Query 做区间均值并重建区间内全部日期。Point 复用年度块，按年度 batch 的有效元素权重累积 micro-batch 梯度。Task 1 Physics 接口可显式选择 FP32，沿用原公式和 mask。
+- Research 有 211,575,168 个有效训练成员，默认验证为 `soil_coverage`。三种清单成员数依次为 5,037,504、245,724、25,187,520。Full-data 有 236,762,688 个有效成员，自动遍历 119 轮，最后 762,688 条。两模式的归一化独立准备，Physics 各使用固定 32,768 条训练序列。默认 common storage 下的 `task2_global_ae_v1` 已备齐统计和三份清单。
+- RTX 5000 Ada BF16 扫描年度 batch 128–4,096，默认 1,024。Point 默认 micro-batch 65,536，200 万条对应 1,954 次更新。32,768 条面板的首读外推单轮训练 3.7–3.9 分钟，默认验证另需约 1.5–1.8 分钟。100 轮 Research 约 8.68–9.45 小时，Full-data 约 8.18–8.61 小时。 [完整基准与入口](README.md#task-2-全球-5-km-环境-autoencoder)
+- 四组真实 NC CUDA 短跑均完成。Temporal Physics 在第一步恢复后，权重、optimizer 和验证损失与连续短跑一致。Full-data 短跑通过 `encoder_last.pt` 导出，三种 Frozen Encoder 入口和曲线生成已验证。CUDA 全仓回归 **154 passed**。正式训练由用户启动。
 
 ## Task 1 全球 5 km 环境数据（2026-12-02–03）
 

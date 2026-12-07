@@ -73,6 +73,106 @@ with Environment(path, cache_static=True, chunk_cache_mib=32) as env:
 
 在同一批年度内抽样的 Point 请求上，直接读取实测为首次 5,597、复读 30,894 样本每秒，先读整年再抽样为 3,877、26,647，默认使用直接读取。根据正式文件的完整自然年实测吞吐，100 万、1,000 万、5,000 万条序列的首次读取外推分别为 13.9 分钟、2.31 小时、11.54 小时，重复读取外推分别为 1.6 分钟、15.8 分钟、1.32 小时。外推沿用本次样本局部性和缓存条件。小面板外推预处理约 7.1 分钟，实际 NFS 分块写入、统计与同步使整次构建耗时 26 分 43 秒。
 
+## Task 2 全球 5 km 环境 Autoencoder
+
+Point Vanilla、Point Physics、Temporal Vanilla 和 Temporal Physics 共用 Task 1 的正式 NC。17 个环境驱动包含已结束年份的 CH₄ 和 CO₂ 浓度，训练与模型选择只使用环境 X。Point 从整年数据中展开有效日期。Temporal 在每个 5 km 像元上运行一次 GRU，用同一投影生成 1、7、30 天及自然年四种 Query，各自重建区间内的所有日期。Physics 模型通过同一 Task 1 接口以 FP32 计算五个逐日目标。
+
+合法成员要求投影及 ERA5 映射有效，至少有一个可用的静态、逐日或已可见的年度驱动。有效像元有 5,037,504 个。seed 42 的采样先完成一轮全空间覆盖，再进入下一轮，跨 epoch 不放回。Research 的 211,575,168 条成员来自 1979–2020 年，每轮按固定 2021–2025 年清单验证并按各模型的目标损失选取 `best.pt`。Full-data 使用全时段 236,762,688 条成员，`auto` 对应 119 轮，末轮 762,688 条，最终导出 `last.pt` 对应的 Encoder。
+
+### 数据检查和归一化
+
+```bash
+conda activate fm
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+ae_research=encoding/configs/global_ae_research.yaml
+ae_full=encoding/configs/global_ae_full_data.yaml
+ae_root=/common/users/rd1281/methane_data/environment/task2_global_ae_v1
+
+python -m encoding.global_ae_data --config "$ae_research" --inspect
+python -m encoding.global_ae_data --config "$ae_research" --all-validation
+python -m encoding.global_ae_data --config "$ae_full"
+```
+
+预处理目录按模式隔离。连续变量统计为训练范围内有效像元日的总体矩。Physics 统计使用各模式固定的 32,768 条训练序列，保存种子、成员摘要及目标有效数。采用 `soil_coverage`、`era5_coverage` 和 `full` 时，固定验证清单分别有 5,037,504、245,724 和 25,187,520 条成员。Query 起点由像元、年份、Query 类型与种子确定。默认目录已备齐两套统计和三份清单，准备命令可按数据身份复用它们。
+
+### 正式训练
+
+```bash
+python -m encoding.train_global_ae train --config "$ae_research" --model point_vanilla
+python -m encoding.train_global_ae train --config "$ae_research" --model point_physics
+python -m encoding.train_global_ae train --config "$ae_research" --model temporal_vanilla
+python -m encoding.train_global_ae train --config "$ae_research" --model temporal_physics
+
+python -m encoding.train_global_ae train --config "$ae_full" --model temporal_physics
+```
+
+Full-data 命令同样支持四个 `--model` 值，可用 `--epochs` 指定较小预算。两种模式分别写入 `$ae_root/research` 和 `$ae_root/full_data`。`--output-root` 可在准备和训练时共同覆盖。运行目录默认取模型名，使用 `--run-name` 可保留不同实验。
+
+以下示例切换至固定的 20,000 条分层 ERA5 验证清单，并设置训练批、验证批、Point micro-batch 和 worker 数量。去掉两条命令中的 `--validation-count` 可使用完整 `era5_coverage`，`--validation-mode full` 选择五年全部成员。
+
+```bash
+python -m encoding.global_ae_data --config "$ae_research" --validation-mode era5_coverage --validation-count 20000
+python -m encoding.train_global_ae train --config "$ae_research" --model point_physics \
+  --run-name point_physics_era5_20k --validation-mode era5_coverage --validation-count 20000 \
+  --batch-size 2048 --validation-batch-size 1024 --point-micro-batch 65536 --workers 4
+```
+
+### 后台运行与恢复
+
+```bash
+mkdir -p "$ae_root/nohup"
+ae_log="$ae_root/nohup/research-temporal_physics.log"
+nohup python -u -m encoding.train_global_ae train --config "$ae_research" --model temporal_physics \
+  > "$ae_log" 2>&1 &
+echo $!
+tail -f "$ae_log"
+
+# Resume a stopped run using the same experiment options.
+nohup python -u -m encoding.train_global_ae train --config "$ae_research" --model temporal_physics \
+  --resume >> "$ae_log" 2>&1 &
+```
+
+`SIGTERM` 或 `SIGINT` 会在当前更新后保存进度。`--checkpoint-every-steps` 控制周期，默认 100 次更新。恢复点以 `last.pt` 的已完成批次为准。`metrics.jsonl` 记录完整 epoch 的覆盖、损失、各变量有效数、各 Query 的 covariance spectrum 与 effective rank。
+
+### 导出、曲线与复测
+
+```bash
+ae_run="$ae_root/research/temporal_physics"
+python -m encoding.train_global_ae export --checkpoint "$ae_run/best.pt" --output "$ae_run/encoder_best.pt"
+python -m encoding.train_global_ae plot --run-dir "$ae_run" --output "$ae_run/loss_curves.png"
+
+mkdir -p "$ae_root/benchmarks"
+python -m encoding.benchmark_global_ae --output "$ae_root/benchmarks/rtx5000_ada_recheck.json"
+python -m pytest -q encoding/tests/test_global_environment.py encoding/tests/test_global_ae.py
+```
+
+Full-data 导出使用同一命令的 `last.pt`。导出的 Point Encoder 提供 `encode_point(raw)`，Temporal Encoder 提供 `encode_sequence(raw)` 和 `encode_temporal_query(raw, start, end)`。`raw` 来自 Task 1 的 `get_point(s)` 或 `get_sequence(s)`。`start` 和 `end` 是相对输入起点的日偏移，左闭右开。 [Task 2 技术说明与真实 RTX 5000 Ada 基准](encoding/README.md#task-2-全球-5-km-环境-autoencoder)
+
+## Task 3 全球冻结 Encoder 的观测下游实验
+
+FLUXNET 和 Chamber 使用 Task 6C 的完整 temporal split、原标签归一化和原 Raw103D 缓存。命令每次接收一个 Task 2 Frozen Encoder，对两个数据集分别运行 32 维 Embedding 和 135 维 Raw103D + Embedding。冻结 Encoder 用 FP32 eval 生成特征，只有下游 MLP 更新。默认沿用 Task 6C 的 CUDA BF16 训练配置。
+
+```bash
+conda activate fm
+bash encoding/run_global_ae_downstream.sh \
+  --model temporal_physics \
+  --encoder /path/to/encoder_best.pt \
+  --output-dir /path/to/downstream
+```
+
+`--model` 支持 `point_vanilla`、`point_physics`、`temporal_vanilla`、`temporal_physics`。`--seed` 可重复指定，每个 seed 使用对应的 Task 6C 归档 Raw103D 权重。默认 seed 为 42，使用 `baseline/configs/temporal.yaml`。Raw103D 整集指标取自原 `testing.json`，测试分组用同一归档权重评分并在四个 Encoder 间共享。`--config` 可指定其他包含该 seed 已归档 Raw103D 对照的 Task 6C 配置。
+
+点查询优先读取原址像元的 Task 1 NC 记录。缺少该记录时，按原经纬度用 DriverRegistry 读取 SoilGrids、ERA5、粗静态与年度浓度，保留物理值及逐变量 mask。原址像元年的 fallback 输入可由四个 Encoder 共用。Temporal 用从 1 月 1 日到 Query 结束的有效前缀，Point 只编码 Query 内的日期。两个路径都由同一 Frozen Encoder 应用 Task 2 归一化。矩形查询使用相交且映射有效的 NC 像元并做等权池化。
+
+运行目录中的 `results.json` 和 `results.csv` 记录完整测试集指标、有效秩、各 split 样本数、读取路径和耗时。测试集按六个土壤变量全有效、部分缺失和全缺失分别评分，各 split 的训练成员保持 Task 6C 定义。任一正式样本无法生成有效 embedding 时，命令报错退出。
+
+| 测试集 | 土壤六项全有效 | 部分缺失 | 六项全缺失 | 总数 |
+| --- | ---: | ---: | ---: | ---: |
+| FLUXNET | 5,732 | 1,462 | 788 | 7,982 |
+| Chamber | 1,060 | 40 | 176 | 1,276 |
+
+Embedding、MLP checkpoint 和结果保存在指定运行目录。默认共用的 fallback 和 Raw103D 评分缓存位于 `/common/users/rd1281/methane_data/environment/task3_global_ae_downstream_v1/`，可用 `--fallback-cache-dir` 和 `--shared-baseline-dir` 覆盖。正式清单需要的 217 份原址像元年已准备到默认 fallback 目录。相同输入和配置可直接重跑同一命令复用已有产物。用 CPU 做独立短跑时，可另选临时输出和缓存目录，并加上 `--device cpu --precision fp32 --smoke-rows 24 --epochs 2`。
+
 ## ERA5 数据预处理
 
 下载 1979–2025 ERA5 Daily Statistics，每次请求一个变量的一整年，逐个顺序提交；`tp` 用 Sum，其余用 Mean。

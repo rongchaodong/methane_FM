@@ -42,7 +42,7 @@ def physics_targets(drivers, present, sm_negative_tolerance=.001):
                                  sm_negative_tolerance)
 
 
-def daily_physics_targets(soil, soil_present, sm, sm_present, sm_negative_tolerance=.001):
+def daily_physics_targets(soil, soil_present, sm, sm_present, sm_negative_tolerance=.001, *, dtype=np.float64):
     """Broadcast static soil state over a broadcast-compatible daily moisture array."""
     bd_raw, clay_raw, sand_raw, silt_raw = np.moveaxis(soil, -1, 0)
     bd, clay, sand, silt = bd_raw / 100, clay_raw / 1000, sand_raw / 1000, silt_raw / 1000
@@ -62,7 +62,7 @@ def daily_physics_targets(soil, soil_present, sm, sm_present, sm_negative_tolera
     shape = water.shape
     valid = np.stack((np.broadcast_to(valid_bd, shape), water, water, np.broadcast_to(texture, shape), diffusion), axis=-1)
     effective_sm = np.maximum(sm, 0)
-    values = np.zeros(valid.shape, dtype=np.float64)
+    values = np.zeros(valid.shape, dtype=dtype)
     values[..., 0] = np.where(valid_bd, porosity, 0)
     coarse = np.zeros(texture.shape, dtype=bd.dtype)
     coarse[texture] = .45 * sand[texture] + .20 * silt[texture] + .14 * clay[texture]

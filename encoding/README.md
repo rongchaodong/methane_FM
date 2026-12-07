@@ -133,3 +133,71 @@ python -m encoding.performance cache --checkpoint "$PILOT/last.pt" --sweep-worke
 默认训练批大小 64 / 64 / 48 / 32 / 16 依次对应 Point、0.05°、0.25°、0.5°、1°。验证独立使用 128 / 128 / 96 / 64 / 32。两者用 8 个 reader worker、预取深度 2 与 pinned memory。每轮结束释放训练 reader，再启动验证 reader。RTX 5000 Ada 上，8 worker 的训练面板使用正式 loader 首读 124.9 序列/秒，保留 worker 时的同面板热读为 136.2 序列/秒。固定的 1,792 条验证性能样本使用正式 loader 首读约 192 序列/秒。按 4 轮 252,759 条和 20 轮 1,262,536 条训练任务以及每轮 64,662 条验证任务外推，总耗时约 0.9–1.0 小时和 4.3–4.9 小时。估算来自真实短跑，正式运行另计冷读、诊断和 checkpoint 波动。
 
 20 轮的计划 optimizer 更新由约 15.2 万降至 36,929。学习率仍为 0.0003，EMA 每次更新的动量为 0.996。较大的同类 batch 会改变方差惩罚所见的样本范围与 EMA 对样本的有效时间尺度。正式调参可用固定验证集比较按样本计的收敛速度。
+
+## Task 2 全球 5 km 环境 Autoencoder
+
+输入宽度为 43，包括 14 个连续值、3 张各 4 维的类别 embedding，以及 17 个变量有效位。类别原始 ID 通过冻结的词表映射，索引 0 表示缺失。Point 将一次年度块读入展开，按整批有效元素计算组权重，再将梯度累积至一次 AdamW 更新。Temporal 的 64 维单向 GRU 从年首零状态开始。四种时间范围共享 hidden states，分别取区间均值，再通过同一个 32 维投影。逐日解码使用年内日序的正弦、余弦与 Query 内相对位置。闰年使用 366 日周期和完整重建范围。
+
+`physics_for_environment` 的 FP32 路径沿用已验收的公式、阈值和逐目标 mask。模型在读取后从原始值计算 Physics。连续变量用训练范围内的有效像元日计算总体均值与方差。原生格的动态变量按关联的 5 km 像元数加权。Research 直接对 1979–2020 年流式统计，动态统计耗时 132 秒。Full-data 复用了经身份校验的 Task 1 全期动态总体矩。各模式的 Physics 统计分别来自 11,968,856 和 11,968,727 个像元日。验证先汇总各变量的误差和有效数，再按组及 Query 加权。
+
+固定验证清单按年份和原生格排列。`soil_coverage` 各年份分别有 1,007,501、1,007,501、1,007,501、1,007,501、1,007,500 条。`era5_coverage` 各年份有 49,145、49,145、49,145、49,145、49,144 条。`full` 每年有 5,037,504 条。配置 `validation.count` 时，从按年份及空间排列的清单分层抽取固定成员。每轮验证完整遍历对应清单。
+
+### RTX 5000 Ada 实测
+
+PyTorch 2.14.1+cu126、CUDA BF16、4 个 reader、预取 2。每次测试从实际训练计划或固定验证清单的八个空间和时间窗口读取 32,768 条年度序列。首次读取前请求逐出 NC 的客户端页缓存，复读重用同一 loader 与工作负载。训练包含 NC 读取、传输、全部 Query 和日期的 forward、适用时的逐日 Physics、backward、latent 统计和 AdamW 更新。下表单位为首次／复读序列每秒，Point 的 micro-batch 固定为 65,536 像元日。
+
+| 模型 | Batch 128 | Batch 512 | Batch 1,024 | Batch 2,048 | Batch 4,096 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Point Vanilla | 6,431 / 15,530 | 8,304 / 25,409 | 8,897 / 35,738 | 9,547 / 42,293 | 8,934 / 40,017 |
+| Point Physics | 6,711 / 14,387 | 8,236 / 23,480 | 8,713 / 31,285 | 9,193 / 34,689 | 9,215 / 33,211 |
+| Temporal Vanilla | 6,255 / 12,608 | 7,924 / 25,700 | 9,007 / 34,838 | 9,394 / 46,891 | 9,441 / 46,138 |
+| Temporal Physics | 5,968 / 10,944 | 8,034 / 23,240 | 8,655 / 30,870 | 9,019 / 35,467 | 8,953 / 30,594 |
+
+在年度 batch 1,024 时，Point Vanilla 的 micro-batch 32,768 与 131,072 分别实测 8,700／25,345 和 8,900／36,085 序列每秒。Point Physics 分别为 8,293／22,807 和 8,576／30,958。四个模型默认 batch 1,024，首读吞吐与各自最快的批量相差约 4%–7%，每轮 1,954 次更新。Point 默认 micro-batch 65,536，一次更新处理一个年度 batch，面板平均为 374,023 个像元日。
+
+| 模型 | 百万像元日/秒 | Loader 等待秒 | GPU 传输／计算秒（首次） | GPU 利用率 | GPU 峰值分配 MiB | CPU 核心 | PSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Point Vanilla | 3.25 / 13.05 | 3.12 / 0.23 | 0.020 / 0.531 | 3% / 18% | 190 | 1.49 / 4.54 | 2.63 / 2.66 |
+| Point Physics | 3.18 / 11.43 | 3.14 / 0.27 | 0.031 / 0.575 | 2% / 43% | 215 | 1.63 / 4.68 | 3.06 / 3.09 |
+| Temporal Vanilla | 3.29 / 12.72 | 3.27 / 0.55 | 0.020 / 0.493 | 6% / 49% | 1,449 | 1.47 / 4.30 | 3.59 / 3.60 |
+| Temporal Physics | 3.16 / 11.28 | 3.25 / 0.52 | 0.032 / 0.688 | 25% / 64% | 1,475 | 1.59 / 4.44 | 3.62 / 3.68 |
+
+双值列依次为首次／复读。默认批的首次 NFS 读入为 889–928 MB/s，复读的挂载点计数增量为零。Loader 等待与 GPU 执行存在重叠。GPU 利用率使用 200 ms 采样。各轮的 CPU、PSS、RSS、GPU 峰值保留显存、optimizer steps 和 NFS 计数保存在 common storage。 [完整 RTX 5000 Ada 基准](/common/users/rd1281/methane_data/environment/task2_global_ae_v1/benchmarks/rtx5000_ada_20261205.json)
+
+验证在真实 NC 上运行完整 forward 和指标汇总。每格先列 32,768 条面板的实测首次／复读秒，再列全清单的首次外推秒和相对于该模型训练一轮的开销。
+
+| 模型 | Soil Coverage | ERA5 Coverage | Full |
+| --- | ---: | ---: | ---: |
+| Point Vanilla | 0.58 / 0.29 → 89.8 s（40%） | 2.70 / 0.60 → 20.3 s（9%） | 0.43 / 0.32 → 333.4 s（148%） |
+| Point Physics | 0.69 / 0.40 → 106.7 s（46%） | 2.85 / 0.74 → 21.4 s（9%） | 0.55 / 0.40 → 422.6 s（184%） |
+| Temporal Vanilla | 0.59 / 0.27 → 90.3 s（41%） | 2.75 / 0.61 → 20.6 s（9%） | 0.43 / 0.25 → 333.2 s（150%） |
+| Temporal Physics | 0.71 / 0.40 → 109.1 s（47%） | 2.84 / 0.82 → 21.3 s（9%） | 0.56 / 0.39 → 427.2 s（185%） |
+
+Research 的累计外推每轮包含 200 万条训练序列与默认 `soil_coverage`，按完成指定轮数计算。Full-data 由独立面板的首次吞吐 7,642–8,042 序列每秒和全部 236,762,688 条成员外推。时间随实际缓存、NFS 负载及早停轮数变化。
+
+| 模型 | 单轮训练分钟 | Research 10 轮 h | 20 轮 h | 50 轮 h | 100 轮 h | Full-data h |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Point Vanilla | 3.75 | 0.87 | 1.75 | 4.37 | 8.74 | 8.25 |
+| Point Physics | 3.83 | 0.93 | 1.87 | 4.67 | 9.34 | 8.37 |
+| Temporal Vanilla | 3.70 | 0.87 | 1.74 | 4.34 | 8.68 | 8.18 |
+| Temporal Physics | 3.85 | 0.94 | 1.89 | 4.72 | 9.45 | 8.61 |
+
+### 使用 Frozen Encoder
+
+```python
+from encoding.environment import Environment
+from encoding.global_ae import load_frozen_encoder
+
+root = "/common/users/rd1281/methane_data/environment"
+point = load_frozen_encoder(f"{root}/task2_global_ae_v1/research/point_vanilla/encoder_best.pt", device="cuda")
+temporal = load_frozen_encoder(f"{root}/task2_global_ae_v1/research/temporal_physics/encoder_best.pt", device="cuda")
+
+with Environment(f"{root}/global_environment_5km_v1.nc") as environment:
+    soil_id = int(environment.soil_ids[10000])
+    z_day = point.encode_point(environment.get_points([soil_id], "2000-02-29"))
+    annual = environment.get_sequences([soil_id], "2000-01-01", "2001-01-01")
+    z_year = temporal.encode_sequence(annual)
+    z_query = temporal.encode_temporal_query(annual, start=59, end=89)
+```
+
+每个接口输出 `[B, 32]`。GRU 从输入首日的零状态开始，Query 可指定每行不同的合法日偏移。池化只使用对应时间区间的 hidden states。模型文件附带环境统计、类别词表、驱动顺序、单位和数据身份。 [数据准备、训练、恢复与导出命令](../README.md#task-2-全球-5-km-环境-autoencoder)

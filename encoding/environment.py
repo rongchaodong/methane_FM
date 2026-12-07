@@ -224,8 +224,20 @@ class Environment:
     def get_point(self, soil_id, day_id):
         return {name: values[0] for name, values in self.get_points([soil_id], day_id).items()}
 
+    def native_blocks(self, start, stop, *, cells_per_block=4096, values=True, validity=True):
+        """Stream native rectangles in file chunk order for weighted dataset statistics."""
+        file = self._open()
+        spatial, temporal = self.block_shape
+        cells_per_block = max(spatial, cells_per_block // spatial * spatial)
+        for first in range(start // temporal * temporal, stop, temporal):
+            days = slice(max(start, first), min(stop, first + temporal))
+            for cell in range(0, len(file.dimensions['era5_cell']), cells_per_block):
+                rows = slice(cell, min(cell + cells_per_block, len(file.dimensions['era5_cell'])))
+                yield (rows, days, file['dynamic'][rows, days, :] if values else None,
+                       file['dynamic_valid'][rows, days] if validity else None)
 
-def physics_for_environment(sample, sm_negative_tolerance=.001):
+
+def physics_for_environment(sample, sm_negative_tolerance=.001, *, dtype=np.float64):
     """Apply the audited baseline formulas to a point or every day of a sequence."""
     from baseline.physics import daily_physics_targets
 
@@ -238,7 +250,7 @@ def physics_for_environment(sample, sm_negative_tolerance=.001):
     extra_axes = (1,) * (sm.ndim + 1 - soil.ndim)
     shape = (*soil.shape[:-1], *extra_axes, soil.shape[-1])
     values, valid, anomalies = daily_physics_targets(soil.reshape(shape), soil_valid.reshape(shape), sm, sm_valid,
-                                                     sm_negative_tolerance)
+                                                     sm_negative_tolerance, dtype=dtype)
     if "time_valid" in sample:
         observed = np.asarray(sample["time_valid"], dtype=bool)
         valid &= observed[..., None]

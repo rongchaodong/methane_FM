@@ -72,16 +72,20 @@ class EnvironmentBatches(Sampler):
     def __len__(self):
         return (self.count + self.batch_size - 1) // self.batch_size
 
-    def __iter__(self):
-        if not self.count:
-            return
+    def member_order(self):
         rng = np.random.default_rng([self.seed, self.epoch])
-        if self.order == "block":
+        if self.order == "block" and self.count:
             starts = rng.permutation(np.arange(0, self.count, self.block_size))
             blocks = [rng.permutation(self.sorted_members[s:s + self.block_size]) for s in starts]
-            members = np.concatenate(blocks)
-        else:
-            members = rng.permutation(self.count) if self.order == "random" else np.arange(self.count)
+            return np.concatenate(blocks)
+        return rng.permutation(self.count) if self.order == "random" else np.arange(self.count)
+
+    def __iter__(self):
+        if self.order == "given":
+            for start in range(0, self.count, self.batch_size):
+                yield np.arange(start, min(start + self.batch_size, self.count))
+            return
+        members = self.member_order()
         for start in range(0, self.count, self.batch_size):
             yield members[start:start + self.batch_size]
 
@@ -92,11 +96,11 @@ def _convert_batch(batch):
 
 
 def environment_loader(dataset, *, batch_size=128, workers=0, prefetch_factor=2, block_shuffle_size=512,
-                       seed=42, order="block", persistent_workers=False, pin_memory=False):
+                       seed=42, order="block", persistent_workers=False, pin_memory=False, generator=None):
     sampler = EnvironmentBatches(dataset, batch_size, block_shuffle_size, seed=seed, order=order)
     # DataLoader passes one vector of indices into __getitem__. Each worker
     # opens its own lazy HDF5 handle after the parent closes the planning handle.
     dataset.environment.close()
     options = dict(prefetch_factor=prefetch_factor, persistent_workers=persistent_workers) if workers else {}
     return DataLoader(dataset, sampler=sampler, batch_size=None, collate_fn=_convert_batch, num_workers=workers,
-                      pin_memory=pin_memory, **options)
+                      pin_memory=pin_memory, generator=generator, **options)

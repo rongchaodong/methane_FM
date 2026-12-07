@@ -1,0 +1,27 @@
+training_mode: full_data
+input: /common/users/rd1281/methane_data/environment/global_environment_5km_v1.nc
+output_root: /common/users/rd1281/methane_data/environment/task2_global_ae_v1
+train_years: [1979, 2025]
+validation: false
+samples_per_epoch: 2000000
+max_epochs: auto
+early_stopping: false
+seed: 42
+embedding_dim: 32
+gru_hidden_dim: 64
+gru_layers: 1
+categorical_embedding_dim: 4
+optimizer: AdamW
+learning_rate: 0.001
+weight_decay: 0.0001
+precision: bf16
+physics_precision: fp32
+physics_samples: 32768
+device: cuda
+batch_size: 1024
+point_micro_batch: 65536
+workers: 4
+prefetch_factor: 2
+chunk_cache_mib: 32
+block_shuffle_size: 4096
+checkpoint_every_steps: 100
