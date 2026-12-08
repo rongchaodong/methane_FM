@@ -1,7 +1,13 @@
 # Run from the repository root.
 feature:
-  kind: raw
+  kind: raw_global_temporal_physics
   environment_config: encoding/configs/environmental_jepa.yaml
+  environment_nc: /common/users/rd1281/methane_data/environment/global_environment_5km_v1.nc
+  preaggregated_environment: /common/users/rd1281/methane_data/environment
+  checkpoint: /common/users/rd1281/methane_data/environment/task2_global_ae_v1/research/temporal_physics_bs2048/encoder_best.pt
+  point_fallback_dir: /common/users/rd1281/methane_data/environment/task3_global_ae_downstream_v1/fallback
+  pixel_batch_size: 1024
+  # Set rectangle_index to the audited rectangle-index.npz to reuse fixed pixel IDs.
 
 data:
   simulation_dir: data/methane_data/simulations
@@ -15,21 +21,18 @@ data:
     precision: fp32
     location_year: true
     batch_size: 256
-    batch_sizes: {tem_emission: 512, tem_uptake: 128, memo_uptake: 64, fluxnet: 256, chamber: 128}
+    batch_sizes: {fluxnet: 256, chamber: 128}
     block_rows: 1024
-    block_rows_by_product: {tem_uptake: 256, memo_uptake: 192, fluxnet: 256, chamber: 128}
+    block_rows_by_product: {fluxnet: 256, chamber: 128}
     num_workers: 4
     prefetch_factor: 1
     pin_memory: true
     source_cache: {netcdf_chunk_cache_mib: 32}
   split_seed: 42
   split_manifest_dir: moe/runs/splits-v3
-  simulation_mode: full
-  simulation_split_mode: temporal
-  simulation_date_range: ['1979-01-01', '9999-01-01']
-  simulation_tile_mib: 16
+  simulation_manifest_dir: moe/runs/simulation-nc-covered-v1
+  simulation_require_nc_coverage: true
   simulation_daily_start: '1979-01-01'
-  simulation_spatial_block_degrees: 5
   observation_split_mode: temporal
   observation_short_sites: train_only
   observation_date_range: ['1980-01-01', '2026-01-01']
@@ -93,9 +96,16 @@ training:
     output_dir: moe/runs
   pretrain:
     sources: [TEM, MeMo]
-    source_weights: {TEM: 1.0, MeMo: 1.0}
-    validation_interval_steps: 10000
-    validation_probe_batches_per_product: 16
+    # The frozen pool size determines the maximum number of epochs.
+    samples_per_epoch: 2000000
+    batch_size: 2048
+    num_workers: 4
+    prefetch_factor: 2
+    pin_memory: true
+    cpu_threads: 2
+    patience: 5
+    checkpoint_interval_steps: 100
+    output_dir: moe/runs/simulation-global-physics-nc-covered-v1
     growth:
       mode: monitor
       warmup_steps: 100

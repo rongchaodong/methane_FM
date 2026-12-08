@@ -10,7 +10,7 @@ from encoding.training import load_config
 
 from .checkpoint import load_checkpoint, restore_encoder, restore_model
 from .data import MoEDatasetAdapter, ShardBatchSampler, _collator
-from .encoder import load_feature_provider
+from .global_features import GLOBAL_FEATURE, load_feature_provider
 from .splits import _read_snapshot, loader_partitions
 from .training import _device_and_amp, _make_criterion, run_epoch
 
@@ -18,6 +18,8 @@ from .training import _device_and_amp, _make_criterion, run_epoch
 def evaluate_checkpoint(config, checkpoint, *, products=None, device="auto", batch_size=2048):
     payload = load_checkpoint(checkpoint)
     settings = payload["effective_config"]
+    if settings.get("simulation_scope") is not None:
+        raise ValueError("Use an Observation checkpoint to evaluate Testing metrics")
     if batch_size < 1:
         raise ValueError("Evaluation batch size must be positive")
     if products is None:
@@ -43,11 +45,13 @@ def evaluate_checkpoint(config, checkpoint, *, products=None, device="auto", bat
         raise ValueError("Testing partition differs from the selected Training manifest")
     data = {**config.get("data", {}), **settings["data"]}
     data["cache_export"] = config.get("data", {}).get("cache_export", {})
-    gatherer = provider.make_gatherer() if data["embedding_mode"] == "online" else None
-    collator = _collator(data, gatherer, provider.provenance, provider)
+    global_features = getattr(provider, "kind", None) == GLOBAL_FEATURE
+    gatherer = provider.make_gatherer() if data["embedding_mode"] == "online" and not global_features else None
+    collator = provider.make_collator() if global_features else _collator(data, gatherer, provider.provenance, provider)
     dataset = MoEDatasetAdapter(segments, provenance)
-    if hasattr(collator.cache, "validate_partition"):
-        collator.cache.validate_partition(provenance)
+    cache = getattr(collator, "cache", None)
+    if hasattr(cache, "validate_partition"):
+        cache.validate_partition(provenance)
     if dataset.streaming:
         sampler = ShardBatchSampler(dataset.shard_lengths, batch_size, shuffle=False, seed=0)
         loader = DataLoader(dataset, batch_sampler=sampler, collate_fn=collator, num_workers=0)
@@ -63,8 +67,10 @@ def evaluate_checkpoint(config, checkpoint, *, products=None, device="auto", bat
                 "metrics": metrics}
     finally:
         dataset.close()
-        if collator.cache is not None:
-            collator.cache.close()
+        if cache is not None:
+            cache.close()
+        if global_features:
+            collator.close()
         if gatherer is not None:
             for source in gatherer.sources.values():
                 source.close()

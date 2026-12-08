@@ -1,4 +1,4 @@
-# Run from the repository root. This configuration deliberately restricts simulation coverage.
+# Historical JEPA feature provider for small observation runs.
 encoder:
   checkpoint: encoding/model_save/soil_5km_trial_4/encoder.pt
   expected_best_epoch: 4
@@ -8,10 +8,6 @@ data:
   gather_mode: history
   split_seed: 42
   split_manifest_dir: moe/runs/splits-debug-v3
-  simulation_mode: debug
-  simulation_split_mode: temporal
-  simulation_date_range: ['1999-01-01', '2004-01-01']
-  samples_per_simulation_source: {train: 64, validation: 32}
   observation_split_mode: temporal
   observation_short_sites: train_only
 
@@ -24,7 +20,5 @@ training:
     num_workers: 0
     epochs: 1
     output_dir: moe/runs/debug
-  pretrain:
-    sources: [TEM, MeMo]
   finetune:
     sources: [FLUXNET, Chamber]

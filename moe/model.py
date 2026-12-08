@@ -406,7 +406,7 @@ class MoELoss(nn.Module):
     def __init__(
         self, kind="mse", huber_delta=1.0, source_weights=None, task_weights=None, calibration_sources=(),
         balance_weight=0.0, sign_weight=0.0, expert_weight=0.0, min_utilization=0.05,
-        label_normalization=None,
+        label_normalization=None, sample_equal=False,
     ):
         super().__init__()
         if kind not in ("huber", "mse") or huber_delta <= 0:
@@ -425,6 +425,7 @@ class MoELoss(nn.Module):
         self.sign_weight = sign_weight
         self.expert_weight = expert_weight
         self.min_utilization = min_utilization
+        self.sample_equal = sample_equal
         self.calibration = nn.ParameterDict({source: nn.Parameter(torch.zeros(2, 2)) for source in calibration_sources})
 
     @staticmethod
@@ -478,12 +479,17 @@ class MoELoss(nn.Module):
         masks = {source: self.source_mask(sources, source, weights.device) for source in dict.fromkeys(sources)}
         by_source = {}
         objectives = []
+        mass = weights.sum()
+        total = torch.where(mass > 0, mass, 1)
         for index, task in enumerate(TARGET_TYPES):
             task_mass = weights * (types == index)
             risks = {source: self.weighted_mean(losses, task_mass * mask) for source, mask in masks.items()}
             by_source[task] = risks
-            objectives.append(self.task_weights[task] * sum(self.source_weights.get(source, 1.0) * risk
-                                                             for source, risk in risks.items()))
+            if self.sample_equal:
+                objectives.append((losses * task_mass).sum() / total)
+            else:
+                objectives.append(self.task_weights[task] * sum(self.source_weights.get(source, 1.0) * risk
+                                                                 for source, risk in risks.items()))
         return objectives, by_source
 
     def forward(self, output, batch):

@@ -36,6 +36,16 @@ class SoilGrid:
         self.mapped = (environment._take("projection_valid", slice(None)).astype(bool)
                        & (environment._take("era5_index", slice(None)) >= 0))
 
+    def rectangle_pixels(self, lat, lon, delta_lat, delta_lon):
+        grid = self.raster
+        region = SimpleNamespace(lon=lon, delta_lon=delta_lon,
+                                 latitude_bounds=(max(-90, lat - delta_lat / 2), min(90, lat + delta_lat / 2)))
+        pieces = []
+        for window, mask in covered_windows(grid, region, grid.width * grid.height):
+            row, col = np.nonzero(mask)
+            pieces.append((row + int(window.row_off)) * grid.width + col + int(window.col_off))
+        return np.unique(np.concatenate(pieces)) if pieces else self.ids[:0]
+
     def members(self, lat, lon, delta_lat=0., delta_lon=0.):
         """Return the containing NC ID or mapped IDs intersecting a rectangle."""
         if (not np.isfinite([lat, lon, delta_lat, delta_lon]).all() or not -90 <= lat <= 90
@@ -53,20 +63,15 @@ class SoilGrid:
                 return self.ids[:0]
             candidates = np.array([row * grid.width + col])
         else:
-            bounds = max(-90, lat - delta_lat / 2), min(90, lat + delta_lat / 2)
-            region = SimpleNamespace(lon=lon, delta_lon=delta_lon, latitude_bounds=bounds)
-            pieces = []
-            for window, mask in covered_windows(grid, region, grid.width * grid.height):
-                row, col = np.nonzero(mask)
-                pieces.append((row + int(window.row_off)) * grid.width + col + int(window.col_off))
-            if not pieces:
-                return self.ids[:0]
-            candidates = np.unique(np.concatenate(pieces))
+            candidates = self.rectangle_pixels(lat, lon, delta_lat, delta_lon)
+        return self.matched_pixels(candidates, mapped_only=bool(delta_lat))
+
+    def matched_pixels(self, candidates, *, mapped_only=False):
         rows = np.searchsorted(self.ids, candidates)
         inside = rows < len(self.ids)
         rows, candidates = rows[inside], candidates[inside]
         matched = self.ids[rows] == candidates
-        if delta_lat:
+        if mapped_only:
             matched &= self.mapped[rows]
         return self.ids[rows[matched]]
 

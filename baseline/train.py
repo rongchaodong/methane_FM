@@ -21,11 +21,11 @@ from encoding.train_environmental_autoencoder import make_gatherer
 from encoding.training import (TrainingLog, _save_checkpoint, check_run_directory, directory_lock, load_config,
                                restore_rng, rng_state, seed_everything, to_device)
 from moe.cache import EmbeddingCache, _write_json, build_embedding_cache
-from moe.data import ADAPTERS, DATA_QUERY_VERSION, MoEDatasetAdapter, ShardBatchSampler, cache_query_key
+from moe.data import ADAPTERS, DATA_QUERY_VERSION, GRID_PRODUCTS, MoEDatasetAdapter, ShardBatchSampler, cache_query_key
 
 from .features import (EXPERIMENTS, GATHER_MODE, BaselineCachePreparation, EndToEndRegressor, MethaneMLP, RawDrivers,
                        environment_config, feature_source)
-from .manifests import digest, label_statistics, load_manifest, partitions, prepare_manifests
+from .manifests import digest, label_statistics, load_manifest, partitions
 from .physics import PHYSICS_DIM, physics_normalization
 from .raw_ablation import (EMBEDDING_DIM, PHYSICS_AUTOENCODERS, RAW_ABLATIONS, RAW_AUTOENCODERS, RAW_DIM,
                            audit_raw_physics, cached_physics, fit_raw_autoencoder, load_raw_encoder, open_raw_cache,
@@ -576,7 +576,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("prepare", help="Verify and freeze the independent Task 6B temporal manifest")
     pretrain = commands.add_parser("pretrain-raw", help="Fit a raw autoencoder with existing Training and Validation features")
     pretrain.add_argument("--product", required=True, choices=tuple(ADAPTERS))
     pretrain.add_argument("--device")
@@ -605,6 +604,8 @@ def main(argv=None):
             command.add_argument("--training-seeds", type=int, nargs="+", required=True)
             command.add_argument("--encoder-seeds", type=int, nargs="+")
     args = parser.parse_args(argv)
+    if args.product in GRID_PRODUCTS and args.action in {"train", "pretrain-raw", "cache"}:
+        parser.error("Archived Simulation baselines are read-only. Use the new MoE Simulation manifest for training.")
     config = load_config(args.config)
     if args.action == "pretrain-raw":
         report = fit_raw_autoencoder(config, args.product, training_seed=args.training_seed, device=args.device,
@@ -614,14 +615,6 @@ def main(argv=None):
     if args.action == "audit-physics":
         roles = ROLES if args.split == "all" else ROLES[:2] if args.split == "fit" else (args.split,)
         print(json.dumps(audit_raw_physics(config, args.product, roles), indent=2, allow_nan=False))
-        return
-    if args.action == "prepare":
-        destination = Path(config["manifest_dir"])
-        with directory_lock(destination, ".prepare.lock"):
-            manifest = prepare_manifests(config["source_manifest_dir"], destination, seed=config["spatial_sampling_seed"])
-        print(json.dumps({"manifest_sha256": manifest["content_sha256"],
-                          "counts": {p: {role: row["stats"]["valid_labels"] for role, row in d["splits"].items()}
-                                     for p, d in manifest["products"].items()}}, indent=2))
         return
     if args.action == "summarize":
         result = summarize(config, args.experiment, args.product, args.training_seeds,

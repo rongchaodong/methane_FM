@@ -1,6 +1,12 @@
 # 项目状态
 
-当前工作重点为 Task 3 全球冻结 Encoder 的观测下游实验。环境预训练使用下文 Task 1 的正式 NC 和 Task 2 的四个 Encoder。旧观测基线及划分见 Task 6C。
+当前工作重点为 Task 4 Global Physics AE 与 MoE Simulation Pretraining。统一特征为 Raw103D 加冻结 Temporal Physics AE32D，观测数据继续作为最终下游评估。
+
+## Task 4 Simulation 数据与在线 MoE（2026-12-07–08）
+
+- 映射审计复核了 74,426 个矩形，确认 3,292,504 条 Training、6,437 条 Validation 缺少 NC 覆盖。按用户批准排除这些位置后，正式清单有 93,923,628 Training、192,329 Validation，47 轮最多 45,882 次 optimizer 更新。保留了 seed 42 的原有采样结果、原完整清单和排除记录。训练标签统计只取正式 Training。 [正式统计](moe/runs/simulation-nc-covered-v1/statistics.json) · [原覆盖审计](moe/runs/simulation-coverage-performance-v2/audit/coverage.json)
+- Raw103D 读取 `environment_05deg_v1` 和 `environment_1deg_v1` 的逐日原生空间均值、原位静态场和年度浓度，在线计算三个时间窗口。两套环境产品分别有 65,867、17,826 个可用位置，覆盖 NC 1979–2025 年的完整日历，构建与 Simulation 标签和模型权重无关。冻结 Temporal Physics AE 继续读取原 5 km NC 并按像元推理。 [预处理与启动](moe/README.md#预聚合环境产品)
+- 两套产品逻辑大小合计 30.20 GB，累计预处理 23 分 36 秒，全部文件通过 SHA-256 校验。完整产品的 80 个 Query 对照中，Raw103D 最大绝对差为 3.58e-7。RTX 5000 Ada 同成员面板的完整 135D 由 252.9 升至 720.5 样本/s，验证为 826.6 样本/s。正常矩形训练路径读取两套 NPY 和原 5 km NC。全 CUDA 回归 165 项通过，三产品真实短跑与断点恢复通过。正式预训练仍为 K=4、monitor-only、每轮 200 万条、跨 epoch 不放回。长期训练由用户启动。 [基准](moe/runs/simulation-rectangular-environment-v1/benchmark-summary.csv)
 
 ## Task 3 全球冻结 Encoder 的观测下游实验（2026-12-05）
 

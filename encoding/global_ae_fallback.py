@@ -23,9 +23,10 @@ def _digest(value):
 class NativePointFallback:
     """Use the source readers at the observation coordinate, with Task 1 calendar semantics."""
 
-    def __init__(self, environment, registry, sampling, directory, data_identity):
+    def __init__(self, environment, registry, sampling, directory, data_identity, *, persist=True):
         self.environment, self.registry, self.sampling = environment, registry, sampling
         self.sources = None
+        self.persist = persist
         self.source_reads = self.disk_hits = 0
         self.fingerprint = _digest({"version": "native-point-year-v1", "environment": data_identity,
                                     "registry": registry.to_dict(),
@@ -99,6 +100,9 @@ class NativePointFallback:
     def _cached_year(self, lat, lon, index):
         path = self.directory / f"{_digest([lat, lon, int(self.environment.years[index])])}.npz"
         if not path.is_file():
+            if not self.persist:
+                self.source_reads += 1
+                return self._read_year(lat, lon, index)
             self.directory.mkdir(parents=True, exist_ok=True)
             with (self.directory / ".write.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)

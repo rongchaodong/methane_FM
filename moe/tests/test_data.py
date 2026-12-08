@@ -18,7 +18,8 @@ from moe.cache import EmbeddingCache, build_embedding_cache
 from moe.encoder import load_feature_provider
 from moe.checkpoint import FORMAT_VERSION, load_checkpoint, restore_model
 from moe.model import ContinualMethaneMoE, MoELoss
-from moe.simulation import block_ids
+from moe.simulation import (SimulationEpochSampler, SimulationMembers, _build_members, verify_simulation_members)
+from moe import simulation
 from moe.splits import _read_snapshot, loader_partitions, prepare_manifest, stage_manifests, training_label_statistics
 from moe import training
 from moe.training import run_training
@@ -70,7 +71,7 @@ def test_memo_uses_calendar_days_and_negative_uptake(tmp_path):
     assert samples[2]["filter_reason"] == "negative_uptake_amount"
 
 
-def test_tem_uptake_orients_the_field_and_keeps_both_signs(tmp_path):
+def test_tem_uptake_orients_the_field_and_keeps_both_signs(tmp_path, monkeypatch):
     path = tmp_path / data.ADAPTERS["tem_uptake"]["path"]
     axes = {"month": [1, 2, 3], "year": [1978, 2000, 2001], "longitude": np.arange(-180, -178, .5),
             "latitude": [90, 89.5, 89, 88.5]}
@@ -80,36 +81,53 @@ def test_tem_uptake_orients_the_field_and_keeps_both_signs(tmp_path):
     values[:, 0] = -100
     values[..., 0] = np.nan
     _grid_file(path, axes, "ch4_oxidation", values)
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
-    snapshot = prepare_manifest(config, ["tem_uptake"], "pretrain")
-    _, manifest = snapshot
-    product = manifest["products"]["tem_uptake"]
-    assert product["input_stats"]["applied_sign"] == 1
-    check = product["input_stats"]["training_native_signs"]
-    assert check["negative"] > check["positive"]
-    assert product["input_stats"]["raw_signs"]["positive"] > product["input_stats"]["raw_signs"]["negative"]
-    assert set(product["input_stats"]["by_year"]) == {"2000", "2001"}
-    observed = set()
-    for segments, _ in loader_partitions([snapshot]):
-        for segment in segments:
-            try:
-                observed.update(segment[index]["target"] for index in range(len(segment)))
-                assert segment[0]["query"].latitude_bounds == (89.5, 90.0)
-            finally:
-                segment.close()
+    config = {**_grid_config(tmp_path), "simulation_date_range": ["1978-01-01", "2021-01-01"]}
+    inputs = data.product_inputs(config, ["tem_uptake"])["tem_uptake"]
+    monkeypatch.setitem(simulation.SIMULATION_YEARS, "tem_uptake", ((2000, 2000), (2001, 2001)))
+    product = _build_members("tem_uptake", inputs, tmp_path)
+    assert product["native_geometry"]["applied_sign"] == 1
+    assert product["census_by_scope"]["train"]["negative"] > product["census_by_scope"]["train"]["positive"]
+    assert product["census_by_scope"]["outside_split"]["negative"] > 0
+    grid = simulation.open_grid("tem_uptake", inputs)
+    split = product["splits"]["train"]
+    segment = SimulationMembers(grid, tmp_path / split["file"], split)
+    assert {segment[i]["target"] for i in range(len(segment))} == {-2, 0, 1}
+    assert segment[0]["query"].latitude_bounds == (89.5, 90.0)
     assert set(product["splits"]) == {"train", "validation"}
-    assert observed == {-2, 0, 1}
     with pytest.raises(ValueError, match="native signed"):
         data.product_inputs({**config, "adapters": {"tem_uptake": {"sign": -1}}}, ["tem_uptake"])
 
 
-def test_valid_monthly_label_in_polar_padding_raises(tmp_path):
+def test_valid_monthly_label_in_polar_padding_raises(tmp_path, monkeypatch):
     path = tmp_path / data.ADAPTERS["tem_uptake"]["path"]
-    _grid_file(path, {"month": [1], "year": [2000], "longitude": [-180], "latitude": [90, 89.5]},
-               "ch4_oxidation", [[[[8., -1.]]]])
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
+    _grid_file(path, {"month": [1], "year": [2000, 2001], "longitude": [-180], "latitude": [90, 89.5]},
+               "ch4_oxidation", [[[[8., -1.]], [[np.nan, -2.]]]])
+    config = _grid_config(tmp_path)
+    monkeypatch.setitem(simulation.SIMULATION_YEARS, "tem_uptake", ((2000, 2000), (2001, 2001)))
     with pytest.raises(ValueError, match="polar padding contains a valid label"):
-        prepare_manifest(config, ["tem_uptake"], "pretrain")
+        _build_members("tem_uptake", data.product_inputs(config, ["tem_uptake"])["tem_uptake"], tmp_path)
+
+
+@pytest.fixture
+def simulation_config(tmp_path, monkeypatch):
+    for product in data.GRID_PRODUCTS:
+        monkeypatch.setitem(simulation.SIMULATION_YEARS, product, ((1999, 2000), (2001, 2001)))
+    daily = tmp_path / "TEM_EMISSION"
+    daily.mkdir()
+    axes = {"latitude": [40.], "longitude": [-93.5, -93., -92.5], "month": [1, 2], "day": list(range(1, 12))}
+    for year in (1999, 2000, 2001):
+        labels = np.full((1, 3, 2, 11), np.nan)
+        labels[0, 0] = np.arange(22).reshape(2, 11) + year - 1999
+        labels[0, 1, 0, 0] = 2
+        labels[0, 2, 0, 0] = 7 if year == 2001 else -1
+        _grid_file(daily / f"CH4_emission_intensity_{year}.nc", axes, "CH4_emission", labels)
+    _grid_file(tmp_path / data.ADAPTERS["tem_uptake"]["path"],
+               {"month": [1, 2], "year": [1999, 2000, 2001], "longitude": [-90., -89.5],
+                "latitude": [45., 44.5]}, "ch4_oxidation", np.arange(-12, 12).reshape(2, 3, 2, 2))
+    _grid_file(tmp_path / data.ADAPTERS["memo_uptake"]["path"],
+               {"Time": [109, 110, 121, 122, 133, 134], "Lat": [40.5, 41.5], "Lon": [-93.5, -92.5]},
+               "CH4uptake", np.arange(24).reshape(6, 2, 2))
+    return {"simulation_dir": tmp_path, "simulation_manifest_dir": tmp_path / "simulation"}
 
 
 def _chamber(path, rows):
@@ -226,78 +244,116 @@ def test_training_seed_and_replay_use_the_frozen_fitting_partitions(tmp_path, mo
         stage_manifests(duplicate, ["Chamber"], "continual", past_data, resume=False, replay_sources=["Chamber"])
 
 
-def test_full_simulation_ignores_debug_caps_and_resumes_exactly(tmp_path):
-    path = tmp_path / data.ADAPTERS["memo_uptake"]["path"]
-    axes = {"Time": list(range(1, 61)), "Lat": np.arange(20.5, 42.5), "Lon": np.arange(-110.5, -88.5)}
-    values = np.ones((60, 22, 22))
-    values[0, 0, 0], values[0, 0, 1], values[12, 0, 0] = np.nan, 0, -1
-    _grid_file(path, axes, "CH4uptake", values)
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits",
-              "simulation_tile_mib": .02, "samples_per_simulation_source": {"train": 1, "validation": 1}}
-    snapshot = prepare_manifest(config, ["MeMo"], "pretrain")
-    regenerated = run_training({
-        "data": {**config, "split_manifest_dir": tmp_path / "regenerated"},
-        "training": {"pretrain": {"sources": ["MeMo"], "training_seed": 4321}},
-    }, "pretrain", prepare_data=True)
+def test_simulation_sampling_is_reproducible_complete_and_disjoint(tmp_path, simulation_config):
+    snapshot = prepare_manifest(simulation_config, ["TEM", "MeMo"], "pretrain")
+    regenerated = run_training({"data": {**simulation_config, "simulation_manifest_dir": tmp_path / "reproduced"}},
+                               "pretrain", prepare_data=True)
     assert regenerated["manifest"]["sha256"] == snapshot[0]["sha256"]
-    partition = snapshot[1]["products"]["memo_uptake"]["splits"]
-    assert [partition[split]["stats"]["valid_labels"] for split in ("train", "validation")] == [23230, 5808]
-    assert all("members" not in item for item in partition.values())
-    for index, (segments, _) in enumerate(loader_partitions([snapshot])):
-        segment = segments[0]
-        try:
-            sampler = data.ShardBatchSampler(segment.shard_lengths, 8, shuffle=index == 0, seed=3)
-            batches = list(sampler)
-            assert len(segment.shard_lengths) > 1
-            assert sorted(chain.from_iterable(batches)) == list(range(len(segment)))
-            sampler.set_progress(3, 157)
-            assert list(sampler) == batches[157:]
-            seen = {data.cache_query_key(segment[i]["query"]) for i in chain.from_iterable(batches)}
-            assert len(seen) == len(segment)
-            expected = 1994 if index else 1990
-            assert min(segment[i]["query"].start_time.year for i in range(len(segment))) == expected
-            assert segment[0]["query"].delta_lat == 1
-            assert segment[0]["query"].lat in axes["Lat"]
-            shard = range(segment.shard_lengths[0])
-            native = [data.cache_query_key(segment[i]["query"]) for i in shard]
-            cache_queries = [sample["query"] for sample in segment.cache_batch(shard)]
-            assert set(native) == {data.cache_query_key(query) for query in cache_queries}
-            ordered = [(query.lat, query.lon, query.start_time) for query in cache_queries]
-            assert ordered == sorted(ordered)
-            exported = list(segment.cache_blocks(127, 0))
-            export_keys = [data.cache_query_key(row["query"]) for block in exported for row in block]
-            assert len(export_keys) == len(segment) and set(export_keys) == seen
-            assert list(segment.cache_blocks(127, 5)) == exported[5:]
-        finally:
-            segment.close()
+    assert regenerated["max_epochs"] == 1
+    parts = loader_partitions([snapshot])
+    product = snapshot[1]["products"]["tem_emission"]["splits"]
+    assert product["train"]["available_valid_labels"] == 46
+    assert product["train"]["valid_labels"] == 5
+    assert product["train"]["locations"] == 2
+    assert product["validation"]["valid_labels"] == 4
+    assert product["validation"]["locations"] == 3
+    queries = []
+    for segments, _ in parts:
+        keys = [data.cache_query_key(segment[i]["query"]) for segment in segments for i in range(len(segment))]
+        assert len(keys) == len(set(keys))
+        queries.append(set(keys))
+    assert not queries[0].intersection(queries[1])
+    train = parts[0][0]
+    monthly = [segment for segment in train if segment.grid.product != "tem_emission"]
+    assert all(len(segment) == 16 for segment in monthly)
+    stats = snapshot[1]["label_normalization"]
+    uptake = [segment[i]["target"] for segment in monthly for i in range(len(segment))]
+    assert stats["uptake"]["mean"] == pytest.approx(np.mean(uptake))
+    assert stats["uptake"]["std"] == pytest.approx(np.std(uptake))
+    assert stats["uptake"]["count"] == 32
 
 
-def test_full_spatial_partition_uses_corrected_tem_cells(tmp_path):
-    path = tmp_path / data.ADAPTERS["tem_uptake"]["path"]
-    axes = {"month": [1], "year": [2000], "longitude": np.arange(-110, -86, .5),
-            "latitude": np.arange(54.5, 34.5, -.5)}
-    values = -np.arange(1, 1921, dtype=float).reshape(1, 1, 48, 40)
-    _grid_file(path, axes, "ch4_oxidation", values)
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits",
-              "simulation_split_mode": "spatial"}
-    snapshot = prepare_manifest(config, ["tem_uptake"], "pretrain")
-    expected = snapshot[1]["spatial_blocks"]
-    count = 0
-    for segments, provenance in loader_partitions([snapshot]):
-        segment = segments[0]
-        assert len(segment)
-        try:
-            for i in range(len(segment)):
-                sample = segment[i]
-                query = sample["query"]
-                assert int(block_ids(query.lat, query.lon, 5)) in expected[provenance["split"]]
-                yi = int(np.flatnonzero(axes["latitude"] == query.lat - .25)[0])
-                xi = int(np.flatnonzero(axes["longitude"] == query.lon - .25)[0])
-                assert sample["target"] == values[0, 0, xi, yi]
-            count += len(segment)
-        finally:
-            segment.close()
-    assert count == values.size
+def test_simulation_epoch_members_never_repeat_and_resume_uses_saved_order(simulation_config):
+    snapshot = prepare_manifest(simulation_config, ["TEM", "MeMo"], "pretrain")
+    train = data.MoEDatasetAdapter(*loader_partitions([snapshot])[0])
+    sampler = SimulationEpochSampler(train, 3, samples_per_epoch=8)
+    traversed = []
+    counts = []
+    for epoch in range(sampler.epochs):
+        sampler.set_epoch(epoch)
+        batches = list(sampler)
+        counts.append(sum(map(len, batches)))
+        traversed.extend(chain.from_iterable(batches))
+        restored = SimulationEpochSampler(train, 3, samples_per_epoch=8)
+        restored.set_epoch(epoch, 1)
+        assert list(restored) == batches[1:]
+        assert restored.progress(1) == sampler.progress(1)
+        assert restored.sequence_sha256 == sampler.sequence_sha256
+    assert counts == [8, 8, 8, 8, 5]
+    assert sorted(traversed) == list(range(len(train)))
+
+
+def test_covered_simulation_config_requires_published_subset(simulation_config):
+    config = {**simulation_config, "simulation_require_nc_coverage": True}
+    with pytest.raises(FileNotFoundError, match="Publish the approved NC-covered"):
+        simulation.prepare_simulation(config, publish_report=True)
+    simulation.prepare_simulation(simulation_config, publish_report=True)
+    with pytest.raises(ValueError, match="Expected the approved NC-covered"):
+        simulation.prepare_simulation(config)
+
+
+def test_simulation_loss_weights_each_label_once_across_products():
+    criterion = MoELoss(sample_equal=True)
+    values = torch.tensor([1., 2., 3., 4., 5.], requires_grad=True)
+    output = {"emission": values, "uptake": values}
+    batch = {"target": torch.tensor([0., 0., -1., 1., -1.]), "target_type": [0, 0, 1, 1, 1],
+             "source": ["TEM", "TEM", "TEM", "MeMo", "MeMo"]}
+    terms = criterion(output, batch)
+    expected = (values - batch["target"]).square()
+    torch.testing.assert_close(terms["loss"], expected.mean())
+    torch.testing.assert_close(terms["task_objectives"][0], expected[:2].sum() / len(expected))
+    torch.testing.assert_close(terms["task_objectives"][1], expected[2:].sum() / len(expected))
+    torch.testing.assert_close(torch.autograd.grad(terms["loss"], values, retain_graph=True)[0],
+                               torch.autograd.grad(expected.mean(), values)[0])
+
+
+def test_online_simulation_weather_shares_reads_but_preserves_both_windows():
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from encoding.specs import QuerySpec
+    from moe.global_features import BatchWeather
+
+    calls = []
+    anchor = datetime(2019, 1, 1)
+
+    def dynamic(cells, first, last):
+        calls.append(list(zip(cells.tolist(), first.tolist(), last.tolist())))
+        days = first[:, None] + np.arange((last - first).max())
+        values = days + 1000 * cells[:, None]
+        return values[..., None].astype(np.float32), ((days < last[:, None]) & (days != 365))[..., None]
+
+    weather = BatchWeather.__new__(BatchWeather)
+    weather.environment = SimpleNamespace(_year_edges=np.array([0, 365, 731]), years=np.array([2019, 2020]),
+                                          time=np.arange(731), _dynamic=dynamic,
+                                          _day_ids=lambda dates: np.array([(date - anchor).days for date in dates]))
+    weather.shape = (1, 2)
+    weather.compact = np.array([0, 1])
+    weather.drivers = [None]
+    weather.spec = SimpleNamespace(resolution=(1., 1.))
+    weather.geometry = {"lat": np.array([0.]), "lat_bounds": np.array([[-.5, .5]]),
+                        "lon": np.array([0., 1.]), "lon_bounds": np.array([[-.5, .5], [.5, 1.5]])}
+    weather.read_profile = None
+    query = QuerySpec(0., 0., datetime(2020, 1, 2), datetime(2020, 1, 4), .5, .5)
+    encoded, valid = weather.prepare(
+        [query], [datetime(2019, 12, 30)],
+        encoder=(np.array([[0, 1], [1, 1]]), np.array([365, 365]), np.array([368, 367])))
+    assert calls == [[(0, 363, 365), (0, 365, 368), (1, 365, 367)]]
+    np.testing.assert_array_equal(encoded[..., 0], [[365, 366, 367], [1365, 1366, np.nan]])
+    np.testing.assert_array_equal(valid[..., 0], [[False, True, True], [False, True, False]])
+    raw = weather._read_daily([datetime(2019, 12, 31), datetime(2020, 1, 1), datetime(2020, 1, 3)],
+                              np.array([0]), np.array([0]))
+    np.testing.assert_array_equal(raw[:, 0, 0, 0], [364, np.nan, 367])
 
 
 def test_temporal_groups_sort_by_period_and_keep_chamber_zero(tmp_path):
@@ -349,31 +405,19 @@ def test_old_manifest_and_old_cache_are_rejected(tmp_path):
         data._collator({"embedding_mode": "cached", "cache_path": cache}, None, metadata)
 
 
-def test_frozen_manifest_detects_hash_role_and_count_changes(tmp_path):
-    import json
-
-    path = tmp_path / data.ADAPTERS["memo_uptake"]["path"]
-    _grid_file(path, {"Time": [110, 122], "Lat": [40.5], "Lon": [-93.5]}, "CH4uptake", [[[28]], [[29]]])
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
-    ref, original = prepare_manifest(config, ["MeMo"], "pretrain")
-    manifest = Path(ref["path"])
-    changed = deepcopy(original)
-    changed["products"]["memo_uptake"]["splits"]["train"]["shards"][0]["labels"] += 1
-    manifest.write_text(json.dumps(changed))
-    with pytest.raises(ValueError, match="content hash mismatch"):
-        _read_snapshot(manifest)
-    from moe.splits import _json_bytes
-    from hashlib import sha256
-
-    changed = deepcopy(original)
-    changed["products"]["memo_uptake"]["splits"]["testing"] = {}
-    changed.pop("content_sha256")
-    changed["content_sha256"] = sha256(_json_bytes(changed)).hexdigest()
-    manifest.write_text(json.dumps(changed))
-    with pytest.raises(ValueError, match="Invalid split roles"):
-        _read_snapshot(manifest)
-    with pytest.raises(ValueError, match="changed since checkpoint"):
-        _read_snapshot(manifest, ref)
+def test_frozen_simulation_detects_member_and_identity_changes(simulation_config):
+    ref, manifest = prepare_manifest(simulation_config, ["TEM", "MeMo"], "pretrain")
+    path = Path(ref["path"])
+    verify_simulation_members((ref, manifest))
+    descriptor = manifest["products"]["memo_uptake"]["splits"]["train"]
+    member = path.parent / descriptor["file"]
+    contents = member.read_bytes()
+    member.write_bytes(bytes([contents[0] ^ 1]) + contents[1:])
+    with pytest.raises(ValueError, match="member content changed"):
+        verify_simulation_members((ref, manifest))
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(ValueError, match="manifest identity changed"):
+        _read_snapshot(path, ref)
 
 
 def test_label_statistics_use_training_only_and_merge_product_moments():
@@ -406,41 +450,32 @@ def test_finetune_records_inherited_model_and_normalization_or_explicit_independ
             return latent
 
     monkeypatch.setattr(training, "load_environmental_encoder", lambda *_args, **_kw: CachedEncoder())
-    simulation = tmp_path / "TEM_EMISSION"
-    simulation.mkdir()
-    for year, offset in ((1999, 1), (2000, 4), (2001, 7)):
-        _grid_file(simulation / f"CH4_emission_intensity_{year}.nc",
-                   {"latitude": [40.5], "longitude": [-93.5], "month": [2], "day": [1, 2]},
-                   "CH4_emission", [[[[offset, offset + 1]]]])
-    _grid_file(tmp_path / data.ADAPTERS["memo_uptake"]["path"],
-               {"Time": [110, 122, 134], "Lat": [40.5], "Lon": [-93.5]}, "CH4uptake", [[[28]], [[56]], [[84]]])
     flux = tmp_path / "FLUXNET-CH4"
     flux.mkdir()
     (flux / "FLUXNET_CH4_2024.csv").write_text("SITE_ID,LOCATION_LAT,LOCATION_LONG,IGBP\nW,41,-90,WET\n")
     (flux / "FLUXNET_T1_DD.csv").write_text("Site,TIMESTAMP,FCH4_F_ANNOPTLM\n" +
-        "".join(f"W,2020-01-0{i},{i + 10}\n" for i in range(1, 7)))
-    _chamber(tmp_path / "chamber_processed.csv", [("C", 42, 2020, i, -i) for i in range(1, 7)])
+        "".join(f"W,{year}-01-0{i},{i + year - 2000}\n" for year in (2020, 2021) for i in range(1, 7)))
+    _chamber(tmp_path / "chamber_processed.csv",
+             [("C", 42, year, i, -i - year + 2020) for year in (2020, 2021) for i in range(1, 7)])
     cache = tmp_path / "cache"
-    settings = {**_grid_config(tmp_path), "observations_dir": tmp_path, "split_manifest_dir": tmp_path / "splits",
-                "embedding_mode": "cached", "cache_path": cache}
-    simulation_products = ["tem_emission", "MeMo"]
+    settings = {"observations_dir": tmp_path, "split_manifest_dir": tmp_path / "splits",
+                "embedding_mode": "cached", "cache_path": cache, "observation_date_range": ["2020-01-01", "2021-01-01"]}
     options = {"data": settings, "training": {"common": {"device": "cpu", "epochs": 1, "batch_size": 2,
-                "cpu_threads": 2, "log_interval_steps": 2, "checkpoint_interval_steps": 1},
-                "pretrain": {"sources": simulation_products}}}
+                "cpu_threads": 2, "log_interval_steps": 2, "checkpoint_interval_steps": 1}}}
     with pytest.raises(ValueError, match="Finetune requires --checkpoint"):
         run_training(options, "finetune")
-    for stage, products in (("pretrain", simulation_products), ("finetune", ["FLUXNET", "Chamber"])):
-        manifest = prepare_manifest(settings, products, stage)
-        entries = []
-        for segments, _ in loader_partitions([manifest]):
-            for segment in segments:
-                entries.extend((segment[i]["query"], torch.ones(4)) for i in range(len(segment)))
-                if hasattr(segment, "close"):
-                    segment.close()
-        data.save_embedding_cache(cache, entries, CachedEncoder.provenance, simulation=stage == "pretrain")
-    parent = run_training(options, "pretrain", output_dir=tmp_path / "pretrain")["best_checkpoint"]
-    inherited = run_training(options, "finetune", checkpoint=parent, output_dir=tmp_path / "inherited")
-    independent = run_training(options, "finetune", from_scratch=True, output_dir=tmp_path / "independent")
+    sources = ["FLUXNET", "Chamber"]
+    early = prepare_manifest(settings, sources, "finetune")
+    later = {**settings, "observation_cohort": "later", "observation_date_range": ["2021-01-01", "2022-01-01"]}
+    late = prepare_manifest(later, sources, "continual", history=[early])
+    entries = [(row["query"], torch.ones(4)) for snapshot in (early, late)
+               for parts, _ in loader_partitions([snapshot]) for segment in parts for row in segment]
+    data.save_embedding_cache(cache, entries, CachedEncoder.provenance)
+    parent = run_training(options, "finetune", from_scratch=True, output_dir=tmp_path / "first")["best_checkpoint"]
+    inherited = run_training(options | {"data": later}, "finetune", checkpoint=parent, output_dir=tmp_path / "inherited")
+    independent = run_training(options | {"data": {**later, "observation_cohort": None,
+                               "split_manifest_dir": tmp_path / "independent_splits"}},
+                               "finetune", from_scratch=True, output_dir=tmp_path / "independent")
     pre, new, scratch = [load_checkpoint(p)["effective_config"] for p in (parent, inherited["checkpoint"],
                                                                           independent["checkpoint"])]
     assert pre["label_normalization"] == new["label_normalization"] != scratch["label_normalization"]
@@ -448,7 +483,7 @@ def test_finetune_records_inherited_model_and_normalization_or_explicit_independ
     assert scratch["lineage"]["kind"] == "observation_from_scratch"
     terminal = capsys.readouterr().out
     assert '"event"' not in terminal and "\r" not in terminal and "Epoch 1/1" in terminal
-    events = [json.loads(line) for line in (tmp_path / "pretrain" / "metrics.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (tmp_path / "first" / "metrics.jsonl").read_text().splitlines()]
     assert {row["event"] for row in events} == {"startup", "optimizer_progress", "epoch"}
 
 
@@ -560,19 +595,15 @@ def test_cache_verifies_completed_cursors_and_repairs_only_affected_year(tmp_pat
 
 
 @pytest.mark.parametrize("interruption_split", ["train", "validation"])
-def test_pretraining_resumes_an_incomplete_data_pass(tmp_path, monkeypatch, interruption_split):
+def test_pretraining_resumes_an_incomplete_data_pass(tmp_path, monkeypatch, interruption_split, simulation_config):
     class FrozenEncoder(torch.nn.Module):
         provenance = {}
 
         def accept_cached(self, latent):
             return latent
 
-    path = tmp_path / data.ADAPTERS["memo_uptake"]["path"]
-    _grid_file(path, {"Time": [1, 13, 25], "Lat": [41.5, 42.5], "Lon": [0.5, 1.5]}, "CH4uptake",
-               np.arange(1, 13).reshape(3, 2, 2))
-    config = {**_grid_config(tmp_path), "split_manifest_dir": tmp_path / "splits"}
-    snapshot = prepare_manifest(config, ["MeMo"], "pretrain")
-    partitions = loader_partitions([snapshot])
+    snapshot = prepare_manifest(simulation_config, ["TEM", "MeMo"], "pretrain")
+    partitions = loader_partitions([snapshot], ["memo_uptake"])
     seen = []
     entries = []
     for segments, _ in partitions:
@@ -590,11 +621,11 @@ def test_pretraining_resumes_an_incomplete_data_pass(tmp_path, monkeypatch, inte
         seen.extend(data.cache_query_key(row["query"]) for row in samples)
         return collate(samples)
 
-    monkeypatch.setattr(data, "_collator", lambda *_: track)
-    loaders = data.build_loaders({}, partitions, batch_size=2, training_seed=9)
-    options = {"training_seed": 9, "epochs": 1, "batch_size": 2, "learning_rate": 0.001,
-               "checkpoint_interval_steps": 1, "anchor_count": 2}
-    encoder, criterion = FrozenEncoder(), MoELoss()
+    monkeypatch.setattr(training, "_collator", lambda *_: track)
+    options = {"training_seed": 9, "epochs": 1, "batch_size": 2, "learning_rate": 0.001, "num_workers": 0,
+               "checkpoint_interval_steps": 1, "anchor_count": 2, "pin_memory": False, "growth": {"mode": "fixed"}}
+    encoder, criterion = FrozenEncoder(), MoELoss(sample_equal=True)
+    loaders = training._stage_loaders({}, partitions, options, encoder, None, simulation=True)
     save = training.save_checkpoint
 
     def interrupt(*args, **kwargs):
@@ -619,7 +650,7 @@ def test_pretraining_resumes_an_incomplete_data_pass(tmp_path, monkeypatch, inte
     try:
         training._fit(resumed, encoder, criterion, loaders, None, {}, options, "pretrain",
                       checkpoint, None, torch.device("cpu"), None, output, train_history, {})
-        assert len(seen) == len(set(seen)) == 12
+        assert len(seen) == len(set(seen)) == 20
         training._fit(reference, encoder, criterion, loaders, None, {}, options, "pretrain", None, None,
                       torch.device("cpu"), None, tmp_path / "reference", [], {})
         actual = resumed.state_dict()
@@ -632,7 +663,7 @@ def test_pretraining_resumes_an_incomplete_data_pass(tmp_path, monkeypatch, inte
         for loader in loaders:
             loader.dataset.close()
         collate.cache.close()
-    assert train_history[-1]["train"]["samples"] == 8
+    assert train_history[-1]["train"]["samples"] == 16
     assert train_history[-1]["validation"]["samples"] == 4
 
 

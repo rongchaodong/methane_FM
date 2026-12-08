@@ -15,12 +15,12 @@ import numpy as np
 from encoding.specs import QuerySpec, as_datetime
 
 from .data import (
-    ADAPTERS, DATA_QUERY_VERSION, FLUX_UNIT, GRID_PRODUCTS, SPLITS, _date_range, _file_metadata,
+    ADAPTERS, DATA_QUERY_VERSION, FLUX_UNIT, SPLITS, _date_range, _file_metadata,
     _observation_samples, _site_key, product_inputs, product_names,
 )
 from .simulation import (
-    FIT_SPLITS, SimulationSplit, block_ids as _block_ids, grid_input_stats,
-    open_grid, prepare_full_simulation, verify_bitmap, year_partition,
+    FIT_SPLITS, SIMULATION_VERSION, SimulationMembers, SimulationSplit, block_ids as _block_ids,
+    open_grid, prepare_simulation, read_simulation, verify_bitmap,
 )
 from .model import TARGET_TYPES
 
@@ -38,6 +38,8 @@ def _json_bytes(value):
 def _read_snapshot(path, expected=None):
     data = path.read_bytes()
     manifest = json.loads(data)
+    if manifest.get("version") == SIMULATION_VERSION:
+        return read_simulation(path, expected)
     if manifest.get("format_version") != FORMAT_VERSION:
         raise ValueError(f"Unsupported split manifest version: {path}. Prepare splits in a new manifest directory.")
     digest = sha256(_json_bytes({key: value for key, value in manifest.items() if key != "content_sha256"})).hexdigest()
@@ -136,49 +138,6 @@ def _split_stats(members, counts, *, sites=None):
     if sites:
         stats["site_equal_mean"] = float(np.mean([site["target_sum"] / site["labels"] for site in sites.values()]))
     return stats
-
-
-def _block_partition(settings):
-    if settings["simulation_split_mode"] != "spatial":
-        return {}
-    width, seed = settings["block_degrees"], settings["split_seed"]
-    n_blocks = int(np.ceil(180 / width)) * int(np.ceil(360 / width))
-    validation = np.random.default_rng(seed).choice(n_blocks, round(0.2 * n_blocks), replace=False)
-    return {"train": np.setdiff1d(np.arange(n_blocks), validation).tolist(),
-            "validation": np.sort(validation).tolist()}
-
-
-def _debug_simulation(settings, block_lists):
-    width, seed = settings["block_degrees"], settings["split_seed"]
-    products = {}
-    for product, inputs in settings["inputs"].items():
-        grid = open_grid(product, inputs)
-        options = grid.options
-        blocks = _block_ids(grid.lat[:, None], grid.lon[None, :], width).ravel()
-        held_out = np.isin(blocks, block_lists.get("validation", []))
-        raw_counts = grid_input_stats(grid)
-        year_roles = year_partition(grid) if not block_lists else None
-        partitions = {}
-        for index, split in enumerate(FIT_SPLITS):
-            cells = np.flatnonzero((~held_out, held_out)[index]) if block_lists else np.arange(len(blocks))
-            periods = np.flatnonzero(np.isin(grid.period_years, year_roles[split])) if year_roles else None
-            product_seed = np.random.SeedSequence([seed, GRID_PRODUCTS.index(product), index])
-            members, counts = [], Counter()
-            for sample in grid.draw(cells, settings["simulation_budgets"][split], product_seed, periods):
-                counts.update({"raw": 1, f'raw_{sample["raw_sign"]}': 1})
-                if sample["quality_mask"]:
-                    members.append(_member(sample, width))
-                else:
-                    counts[f'filtered_{sample["filter_reason"]}'] += 1
-            stats = _split_stats(members, counts)
-            stats.update(native_candidates=len(cells) * (len(grid.dates) if periods is None else len(periods)),
-                         assigned_blocks=len(np.unique(blocks[cells])))
-            partitions[split] = {"members": members, "stats": stats}
-        if product == "tem_uptake":
-            raw_counts["training_native_signs"] = partitions["train"]["stats"]["raw_signs"]
-        products[product] = {"source": options["source"], "task": options["target_type"],
-                             "splits": partitions, "input_stats": raw_counts, "years": year_roles}
-    return products
 
 
 def _site_profiles(members):
@@ -353,31 +312,17 @@ def _label_key(product, row):
 
 
 def _local_intersections(manifest):
-    simulation = manifest["settings"]["kind"] == "simulation"
-    splits = FIT_SPLITS if simulation else SPLITS
-    raw = {split: {_label_key(p, row) for p, row in _rows(manifest, split)} for split in splits}
-    query = {split: {tuple(row["query"]) for _, row in _rows(manifest, split)} for split in splits}
-    if simulation:
-        grouping = manifest["spatial_blocks"]
-        if not grouping:
-            return {"train/validation": {
-                "raw_labels": len(raw["train"] & raw["validation"]),
-                "exact_queries": len(query["train"] & query["validation"]),
-                "shared_product_years": sum(len(set(data["years"]["train"]) & set(data["years"]["validation"]))
-                                            for data in manifest["products"].values()),
-            }}
-        group_key = "shared_blocks"
-    else:
-        grouping = {split: {_site_key(row["site_id"]) for _, row in _rows(manifest, split)} for split in splits}
-        group_key = "shared_sites"
+    raw = {split: {_label_key(p, row) for p, row in _rows(manifest, split)} for split in SPLITS}
+    query = {split: {tuple(row["query"]) for _, row in _rows(manifest, split)} for split in SPLITS}
+    grouping = {split: {_site_key(row["site_id"]) for _, row in _rows(manifest, split)} for split in SPLITS}
     checks = {
         f"{left}/{right}": {"raw_labels": len(raw[left] & raw[right]),
                             "exact_queries": len(query[left] & query[right]),
-                            group_key: len(set(grouping[left]).intersection(grouping[right]))}
-        for left, right in combinations(splits, 2)
+                            "shared_sites": len(grouping[left] & grouping[right])}
+        for left, right in combinations(SPLITS, 2)
     }
-    if not simulation and manifest["settings"]["observation_split_mode"] == "temporal":
-        for left, right in combinations(splits, 2):
+    if manifest["settings"]["observation_split_mode"] == "temporal":
+        for left, right in combinations(SPLITS, 2):
             invalid = 0
             for data in manifest["products"].values():
                 sites_left, sites_right = data["sites"][left], data["sites"][right]
@@ -423,9 +368,9 @@ def _site_distances(profiles, width):
 
 def prepare_manifest(config, sources, stage, history=(), expected=None):
     """Reuse an existing manifest or publish the first split for this dataset and cohort."""
-    simulation = stage == "pretrain"
-    kind = {"pretrain": "simulation", "finetune": "initial_observation",
-            "continual": "continual_observation"}[stage]
+    if stage == "pretrain":
+        return prepare_simulation(config, expected=expected, publish_report=True)
+    kind = {"finetune": "initial_observation", "continual": "continual_observation"}[stage]
     if stage == "continual":
         cohort = config.get("observation_cohort")
         if not isinstance(cohort, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", cohort):
@@ -437,46 +382,34 @@ def prepare_manifest(config, sources, stage, history=(), expected=None):
     seed, width = int(config.get("split_seed", 42)), float(config.get("simulation_spatial_block_degrees", 5))
     if seed < 0 or not 0.5 <= width < 180:
         raise ValueError("Expected split_seed >= 0 and spatial block degrees in [0.5, 180).")
-    if any(manifest["settings"]["split_seed"] != seed for _, manifest in history):
+    if any(manifest["settings"]["split_seed"] != seed for _, manifest in history
+           if manifest["settings"]["kind"] != "simulation"):
         raise ValueError("The split_seed differs from the historical split manifests.")
-    sim_split = config.get("simulation_split_mode", "temporal")
-    sim_mode = config.get("simulation_mode", "full")
-    if simulation and (sim_split not in {"spatial", "temporal"} or sim_mode not in {"full", "debug"}):
-        raise ValueError("Expected simulation_split_mode temporal/spatial and simulation_mode full/debug.")
-    budgets = {"train": 12000, "validation": 3000} | config.get("samples_per_simulation_source", {})
-    tile_bytes = int(config.get("simulation_tile_mib", 16) * 1024 * 1024)
-    if simulation and tile_bytes < 1:
-        raise ValueError("simulation_tile_mib must be positive.")
     observation_mode = config.get("observation_split_mode", "temporal")
     short_sites = config.get("observation_short_sites", "train_only")
-    if not simulation and (observation_mode not in {"temporal", "spatial"} or
-                           short_sites not in {"train_only", "train_validation", "exclude"}):
+    if observation_mode not in {"temporal", "spatial"} or short_sites not in {"train_only", "train_validation", "exclude"}:
         raise ValueError("Invalid observation_split_mode or observation_short_sites.")
-    if not simulation and any(
+    if any(
         manifest["settings"].get("observation_split_mode") not in (None, observation_mode)
         for _, manifest in history
     ):
         raise ValueError("Observation split mode differs from the historical lineage.")
     site_ids = config.get("observation_site_ids")
-    names = product_names(sources, grid=simulation)
+    names = product_names(sources, grid=False)
     settings = {
         "id": name, "kind": kind, "split_seed": seed, "block_degrees": width,
         "data_query_version": DATA_QUERY_VERSION,
-        "algorithm": (f"simulation_{sim_split}_80_20" if simulation else
-                      "within_site_time_groups_60_20_20" if observation_mode == "temporal" else
+        "algorithm": ("within_site_time_groups_60_20_20" if observation_mode == "temporal" else
                       "site_latest_end_then_start_60_20_20"),
-        "simulation_mode": sim_mode if simulation else None,
-        "simulation_split_mode": sim_split if simulation else None,
-        "simulation_tile_bytes": tile_bytes if simulation and sim_mode == "full" else None,
-        "simulation_budgets": {key: int(budgets[key]) for key in FIT_SPLITS} if simulation and sim_mode == "debug" else None,
-        "site_ids": sorted({_site_key(site) for site in site_ids}) if not simulation and site_ids is not None else None,
+        "simulation_mode": None, "simulation_split_mode": None, "simulation_tile_bytes": None,
+        "simulation_budgets": None,
+        "site_ids": sorted({_site_key(site) for site in site_ids}) if site_ids is not None else None,
         "observation_parents": [ref["sha256"] for ref, manifest in history
                                 if manifest["settings"]["kind"] != "simulation"],
         "inputs": product_inputs(config, names),
     }
-    if not simulation:
-        settings.update(observation_split_mode=observation_mode,
-                        observation_short_sites=short_sites if observation_mode == "temporal" else None)
+    settings.update(observation_split_mode=observation_mode,
+                    observation_short_sites=short_sites if observation_mode == "temporal" else None)
     settings = json.loads(_json_bytes(settings))
     if expected or path.exists():
         ref, manifest = _read_snapshot(path, expected)
@@ -485,23 +418,16 @@ def prepare_manifest(config, sources, stage, history=(), expected=None):
         return ref, manifest
 
     manifest = {"format_version": FORMAT_VERSION, "settings": settings, "flux_unit": FLUX_UNIT}
-    if simulation:
-        blocks = manifest["spatial_blocks"] = _block_partition(settings)
-        if sim_mode == "full":
-            manifest["products"] = prepare_full_simulation(settings, path.parent / "indices", blocks)
-        else:
-            manifest["products"] = _debug_simulation(settings, blocks)
-    else:
-        manifest["products"] = _observations(settings, history)
-        profiles = {name: [(site, dict(metadata, split=split))
-                           for split, group in product["sites"].items() for site, metadata in group.items()]
-                    for name, product in manifest["products"].items()}
-        profiles["all"] = [item for group in profiles.values() for item in group]
-        manifest["location_diagnostics"] = {key: _site_distances(items, width) for key, items in profiles.items()}
+    manifest["products"] = _observations(settings, history)
+    profiles = {name: [(site, dict(metadata, split=split))
+                       for split, group in product["sites"].items() for site, metadata in group.items()]
+                for name, product in manifest["products"].items()}
+    profiles["all"] = [item for group in profiles.values() for item in group]
+    manifest["location_diagnostics"] = {key: _site_distances(items, width) for key, items in profiles.items()}
     manifest["split_intersections"] = _local_intersections(manifest)
     if any(counts["raw_labels"] or counts["exact_queries"] or counts.get("shared_blocks")
            or counts.get("shared_product_years") or counts.get("nonchronological_sites")
-           or (not simulation and observation_mode == "spatial" and counts.get("shared_sites"))
+           or (observation_mode == "spatial" and counts.get("shared_sites"))
            for counts in manifest["split_intersections"].values()):
         raise ValueError("Label, Query, or site-time independence check failed.")
     if settings["inputs"] != json.loads(_json_bytes(product_inputs(config, names))):
@@ -548,6 +474,12 @@ def _check_new_cohort(history, manifest):
 
 
 def stage_manifests(config, sources, stage, past_data, *, resume, replay_sources):
+    if stage == "pretrain":
+        expected = past_data.get("active_manifest") if resume and past_data else None
+        if resume and not expected:
+            raise ValueError("Simulation resume requires its frozen manifest identity")
+        active = prepare_simulation(config, expected=expected)
+        return active, [], [], active[1]["intersections"]
     if config.get("baseline_manifest_dir"):
         from baseline.manifests import FILENAME, VERSION, load_manifest
 
@@ -598,7 +530,7 @@ def stage_manifests(config, sources, stage, past_data, *, resume, replay_sources
     return active, history, replay_names, checks
 
 
-def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
+def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS, simulation_panel=None):
     """Project frozen records onto the fitting inputs and their split-local metadata."""
     snapshots = list(snapshots)
     if snapshots and all(manifest.get("version") == "baseline-temporal-v1" for _, manifest in snapshots):
@@ -628,6 +560,8 @@ def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
         provenance = {"split": split, "flux_unit": FLUX_UNIT, "manifests": [], "products": {}, "data_modes": {}}
         for ref, manifest in snapshots:
             selected = set(manifest["products"]) if names is None else set(names) & manifest["products"].keys()
+            if manifest["settings"].get("kind") == "simulation" and split not in FIT_SPLITS:
+                continue
             if not selected:
                 continue
             provenance["manifests"].append(ref)
@@ -638,6 +572,21 @@ def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
                 metadata = provenance["products"].setdefault(product, {
                     "target_type": data["task"], "valid_labels": 0,
                 })
+                if manifest.get("version") == SIMULATION_VERSION:
+                    name = (ref["sha256"], product)
+                    if name not in grids:
+                        grids[name] = open_grid(product, manifest["settings"]["inputs"][product])
+                    indices = None if simulation_panel is None else simulation_panel[split][product]
+                    segment = SimulationMembers(grids[name], Path(ref["path"]).parent / partition["file"],
+                                                partition, indices=indices)
+                    if indices is not None:
+                        indices = np.asarray(indices, dtype="<u4")
+                        if len(np.unique(indices)) != len(indices) or (indices >= partition["valid_labels"]).any():
+                            raise ValueError(f"Invalid diagnostic Simulation ranks: {product}/{split}")
+                        metadata["panel_ranks_sha256"] = sha256(indices.tobytes()).hexdigest()
+                    metadata["valid_labels"] += len(segment)
+                    segments.append(segment)
+                    continue
                 if "bitmap" in data:
                     name = (ref["sha256"], product)
                     if name not in grids:
@@ -666,6 +615,8 @@ def loader_partitions(snapshots, names=None, *, roles=FIT_SPLITS):
 
 def training_label_statistics(snapshot, products=None):
     """Merge full-coverage, unweighted Training moments independently by task."""
+    if snapshot[1].get("version") == SIMULATION_VERSION:
+        return snapshot[1]["label_normalization"]
     if snapshot[1].get("version") == "baseline-temporal-v1":
         selected = snapshot[1]["products"] if products is None else {
             name: snapshot[1]["products"][name] for name in products}

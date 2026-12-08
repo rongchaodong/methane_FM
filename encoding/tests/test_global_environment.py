@@ -1,4 +1,6 @@
 import json
+from contextlib import closing
+from datetime import datetime
 
 import netCDF4
 import numpy as np
@@ -11,7 +13,7 @@ from encoding.environment import DYNAMIC, Environment, physics_for_environment
 from encoding.environment_loader import EnvironmentBatches, PointDataset, TemporalDataset, environment_loader
 from encoding.sources import _axis_bounds, _axis_indices, containing_cells
 from encoding.specs import DriverRegistry, normalize_longitude
-from preprocessing.global_environment import SOIL, build, calendar
+from preprocessing.global_environment import SOIL, _extract_feature, build, calendar
 
 
 YEARS = (1999, 2000)
@@ -103,6 +105,51 @@ def test_vectorized_native_edges(tmp_path):
             assert valid.all()
             expected = [_axis_indices(axis, bounds, v, 0, step, "intersects", longitude=wrap)[0] for v in values]
             np.testing.assert_array_equal(indexes, expected)
+
+
+def test_native_weather_calendar_preserves_missing_leap_day(tmp_path):
+    path = tmp_path / "gap.nc"
+    with netCDF4.Dataset(path, "w") as file:
+        for dim, size in (("latitude", 1), ("longitude", 2), ("time", 2)):
+            file.createDimension(dim, size)
+            file.createVariable(dim, "i4", (dim,))
+        file["time"].units = "days since 2000-02-28"
+        file["time"][:] = [0, 2]
+        field = file.createVariable("TAIR", "f4", ("time", "latitude", "longitude"), fill_value=np.nan)
+        field[:] = [[[2, 3]], [[4, np.nan]]]
+    result = np.empty((2, 3), dtype=np.float32)
+    _extract_feature(path, "TAIR", ("latitude", "longitude", "time"), np.array([0, 1]),
+                     [datetime(2000, 2, 28), datetime(2000, 2, 29), datetime(2000, 3, 1)], result)
+    np.testing.assert_array_equal(result, [[2, np.nan, 4], [3, np.nan, np.nan]])
+
+
+def test_rectangular_environment_resume_and_raw_windows(environment_file, tmp_path):
+    from baseline.features import RawDrivers
+    from encoding.gather import MultiResolutionGatherer
+    from encoding.global_ae_data import dataset_identity
+    from encoding.sources import build_data_sources
+    from encoding.specs import QuerySpec
+    from moe.rectangular_raw import RectangularRaw
+    from preprocessing.rectangular_environment import build as build_rectangles
+
+    positions = [[.25, .25, .5], [.5, .5, 1.]]
+    registry_path = environment_file.parent / "registry.yaml"
+    assert not build_rectangles(registry_path, environment_file, tmp_path, 1, locations=positions, max_slabs=1)
+    products = build_rectangles(registry_path, environment_file, tmp_path, 1, locations=positions)
+    assert [item["dynamic_shape"] for item in products] == [[1, 731, 5], [1, 731, 5]]
+    registry = DriverRegistry.from_file(registry_path)
+    sampling = {"history_days": 90, "daily_start": "1999-01-01", "spatial_selection": "intersects"}
+    queries = [QuerySpec(.25, .25, "2000-02-29", "2000-03-01", .5, .5),
+               QuerySpec(.5, .5, "2000-02-01", "2000-03-01", 1., 1.),
+               QuerySpec(.25, .25, "1999-12-31", "2000-01-01", .5, .5),
+               QuerySpec(.25, .25, "2000-01-01", "2000-01-02", .5, .5)]
+    with Environment(environment_file) as env:
+        identity = dataset_identity(env)
+    with closing(MultiResolutionGatherer(registry, build_data_sources(registry, sampling), sampling)) as gather:
+        reference = RawDrivers(registry, sampling).extract(gather.gather_sequences(queries)).numpy()
+    with closing(RectangularRaw(registry, sampling, tmp_path, identity)) as reader:
+        actual = reader.extract(reader.contexts(queries)).numpy()
+    np.testing.assert_allclose(actual, reference, atol=1e-6, rtol=0.)
 
 
 @pytest.mark.parametrize("cache_static", [True, False])

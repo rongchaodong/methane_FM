@@ -12,9 +12,6 @@ else
     PRODUCTS=(
         fluxnet
         chamber
-        memo_uptake
-        tem_uptake
-        tem_emission
     )
 fi
 
@@ -30,7 +27,6 @@ EXPERIMENTS=(
 AE_EPOCHS=4
 
 # 可以通过环境变量跳过已经完成的准备阶段
-SKIP_PREPARE="${SKIP_PREPARE:-0}"
 SKIP_AE="${SKIP_AE:-0}"
 
 # 每次启动使用独立日志目录
@@ -77,7 +73,7 @@ run_stage() {
 # 检查数据产品名称
 for product in "${PRODUCTS[@]}"; do
     case "$product" in
-        fluxnet|chamber|memo_uptake|tem_uptake|tem_emission)
+        fluxnet|chamber)
             ;;
         *)
             echo "Unknown product: $product"
@@ -107,15 +103,7 @@ print("GPU:", torch.cuda.get_device_name(0))
 
 df -h .
 
-# Stage 1: Prepare baseline manifests
-if [[ "$SKIP_PREPARE" == "0" ]]; then
-    run_stage "$LOG_DIR/prepare.log" \
-        python -u -m baseline.train prepare
-else
-    echo "Skipping manifest preparation."
-fi
-
-# Stage 2: Train the shared Autoencoder
+# Train the shared Autoencoder
 if [[ "$SKIP_AE" == "0" ]]; then
     run_stage "$LOG_DIR/autoencoder_pretrain.log" \
         python -u -m encoding.train_environmental_autoencoder \
@@ -124,7 +112,7 @@ else
     echo "Skipping Autoencoder pretraining."
 fi
 
-# Stage 3: Run five models for each product
+# Run five models for each product
 for product in "${PRODUCTS[@]}"; do
 
     PRODUCT_LOG="$LOG_DIR/$product"

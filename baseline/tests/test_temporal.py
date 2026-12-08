@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from baseline.features import RawDrivers, feature_source
-from baseline.manifests import (_daily_selection, _source_mask, digest, load_manifest, partitions)
+from baseline.manifests import digest, load_manifest, partitions
 from baseline.physics import (_verified_drivers, masked_physics_errors, mean_physics_error, physics_targets,
                               standardize_physics)
 from baseline.raw_ablation import (RawAutoencoder, _reconstruction_epoch, fit_raw_autoencoder, group_mse, parameter_matched_mlp,
@@ -263,46 +263,22 @@ def real_manifest():
     return load_manifest(DIRECTORY)
 
 
-def test_real_daily_sampling_and_all_native_simulation_members(real_manifest):
+def test_archived_daily_spatial_sampling_provenance(real_manifest):
     original = json.loads((SOURCE / "simulation.json").read_text())
     demo = json.loads((DIRECTORY / "tem_daily_spatial_v1.json").read_text())
     sample = demo["selected"]
-    flats = np.array([row[2] for row in sample], dtype=np.int64)
-    assert len(flats) == len(set(flats)) == demo["selected_grid_count"]
+    flats = {row[2] for row in sample}
+    assert len(flats) == len(sample) == demo["selected_grid_count"]
     assert demo["selected_grid_count"] == round(.1 * demo["candidate_grid_count"])
-    assert real_manifest["products"]["tem_emission"]["spatial_sampling"]["content_sha256"] == digest(demo)
-    for name, source in original["products"].items():
-        current = real_manifest["products"][name]
-        grid = open_grid(name, original["settings"]["inputs"][name])
-        before = SOURCE / "indices" / source["bitmap"]["file"]
-        after = DIRECTORY / "indices" / current["bitmap"]["file"]
-        source_tiles = {}
-        for role in source["splits"].values():
-            for shard in role["shards"]:
-                source_tiles.setdefault(tuple(shard["tile"]), []).append(shard)
-        by_role = {role: {tuple(shard["tile"]): shard for shard in part["shards"]} for role, part in current["splits"].items()}
-        with before.open("rb") as base, after.open("rb") as chosen:
-            if name == "tem_emission":
-                candidate, keep = _daily_selection(grid, base, source, demo["spatial_sampling_seed"], .1)
-                assert candidate.sum() == demo["candidate_grid_count"]
-                np.testing.assert_array_equal(np.flatnonzero(keep), flats)
-                for y, x, index, lat, lon in sample:
-                    assert index == y * len(grid.lon) + x
-                    assert lat == grid.raw_lat[y] + .25 and lon == grid.raw_lon[x] + .25
-            for tile, shards in source_tiles.items():
-                periods, first, native = _source_mask(base, grid, tile, shards)
-                if name == "tem_emission":
-                    native &= keep[first:first + native.shape[1]]
-                for role, part in current["splits"].items():
-                    expected = native & np.isin(grid.period_years[periods], part["years"])[:, None]
-                    if tile in by_role[role]:
-                        _, _, actual = _source_mask(chosen, grid, tile, [by_role[role][tile]])
-                        np.testing.assert_array_equal(actual, expected)
-                    else:
-                        assert not expected.any()
-        assert current["training_normalization"]["count"] == current["splits"]["train"]["stats"]["valid_labels"]
+    product = real_manifest["products"]["tem_emission"]
+    assert product["spatial_sampling"]["content_sha256"] == digest(demo)
+    grid = open_grid("tem_emission", original["settings"]["inputs"]["tem_emission"])
+    for y, x, index, lat, lon in sample:
+        assert index == y * len(grid.lon) + x
+        assert lat == grid.raw_lat[y] + .25 and lon == grid.raw_lon[x] + .25
+    assert product["training_normalization"]["count"] == product["splits"]["train"]["stats"]["valid_labels"]
     for role in SPLITS:
-        assert real_manifest["products"]["tem_emission"]["splits"][role]["stats"]["grids"] == len(flats)
+        assert product["splits"][role]["stats"]["grids"] == len(flats)
 
 
 def test_observation_rows_and_roles_are_exact(real_manifest):

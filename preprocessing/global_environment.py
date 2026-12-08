@@ -287,12 +287,31 @@ def coverage_summary(inputs, native, valid_count, envelopes, land):
             "excluded_pixels_with_valid_clelev": int(bins[..., 1].sum()), "coverage_by_region": regions}
 
 
-def _extract_feature(path, name, coordinates, native_ids, n_days, target):
+def _extract_feature(path, name, coordinates, native_ids, days, target):
     with netCDF4.Dataset(path) as file:
         var = file[name]
         dims = tuple(file[axis].dimensions[0] for axis in coordinates)
         order = [var.dimensions.index(dim) for dim in dims]
         height, width, _ = [var.shape[d] for d in order]
+        if isinstance(days, int):
+            day_slice, positions = slice(0, days), None
+        else:
+            time = file[coordinates[2]]
+            actual = netCDF4.num2date(time[:], time.units, calendar=getattr(time, "calendar", "standard"),
+                                      only_use_cftime_datetimes=False)
+            lookup = {date: index for index, date in enumerate(actual)}
+            indexes = np.array([lookup.get(date, -1) for date in days])
+            positions = np.flatnonzero(indexes >= 0)
+            if not len(positions):
+                target.fill(np.nan)
+                return
+            first, last = indexes[positions].min(), indexes[positions].max()
+            day_slice = slice(first, last + 1)
+            offsets = indexes[positions] - first
+            if len(positions) == len(days) and np.array_equal(offsets, positions):
+                positions = None
+            else:
+                target.fill(np.nan)
         chunks = var.chunking()
         ny, nx = (90, 180) if chunks == "contiguous" else (chunks[order[0]], chunks[order[1]])
         var.set_var_chunk_cache(2 * 1024**2, 1021, .75)
@@ -304,9 +323,13 @@ def _extract_feature(path, name, coordinates, native_ids, n_days, target):
         for ids in groups:
             j, k = divmod(tile[ids[0]], tile_count)
             y, x = j * ny, k * nx
-            keys = [slice(y, min(y + ny, height)), slice(x, min(x + nx, width)), slice(0, n_days)]
+            keys = [slice(y, min(y + ny, height)), slice(x, min(x + nx, width)), day_slice]
             data = physical_values(var, tuple(keys[i] for i in np.argsort(order))).transpose(order)
-            target[ids] = data[rows[ids] - y, cols[ids] - x]
+            selected = data[rows[ids] - y, cols[ids] - x]
+            if positions is None:
+                target[ids] = selected
+            else:
+                target[np.ix_(ids, positions)] = selected[:, offsets]
 
 
 def _extract_shared(args, shm_name, shape, column):
@@ -318,10 +341,12 @@ def _extract_shared(args, shm_name, shape, column):
 
 
 @contextmanager
-def extracted_year(inputs, native_ids, year, pool=None):
-    n_days = len(yearly_dates(year))
+def extracted_year(inputs, native_ids, year, pool=None, *, match_dates=False):
+    dates = yearly_dates(year)
+    n_days = len(dates)
     shape = len(DYNAMIC), len(native_ids), n_days
-    args = [(inputs.path(name, year), inputs.drivers[name].variable or name, inputs.era.spec.coordinates, native_ids, n_days)
+    args = [(inputs.path(name, year), inputs.drivers[name].variable or name, inputs.era.spec.coordinates, native_ids,
+             dates if match_dates else n_days)
             for name in DYNAMIC]
     if pool is None:
         data = np.empty(shape, np.float32)

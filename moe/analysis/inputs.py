@@ -14,7 +14,7 @@ from encoding.training import to_device
 
 from ..checkpoint import load_checkpoint, restore_encoder, restore_model
 from ..data import MoEDatasetAdapter, ShardBatchSampler, _collator
-from ..encoder import load_feature_provider
+from ..global_features import GLOBAL_FEATURE, load_feature_provider
 from ..splits import _read_snapshot, loader_partitions
 
 
@@ -70,8 +70,12 @@ def checkpoint_provider(payload, device, config=None):
     kind = saved.get("feature_provider")
     with torch.random.fork_rng(devices=[]):
         if "feature" in config or "encoder" in config:
-            feature = {**config["feature"], "persist": False} if "feature" in config else None
+            feature = config.get("feature")
+            if feature is not None and feature.get("kind") != GLOBAL_FEATURE:
+                feature = {**feature, "persist": False}
             provider = load_feature_provider(feature, config.get("encoder", {}), saved)
+        elif kind == GLOBAL_FEATURE:
+            provider = load_feature_provider(saved["feature_config"], expected_provenance=saved)
         elif kind == "custom":
             provider = load_feature_provider({
                 **saved, "kind": kind, "definition": saved["feature_definition"],

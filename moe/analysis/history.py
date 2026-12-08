@@ -220,3 +220,14 @@ def growth_history(output, checkpoint, payload, model, metadata, *, anchors_path
         if axis.lines:
             axis.legend()
         save_figure(figure, output / "candidate_validation")
+def plot_losses(history, output):
+    from .plots import plt, save_figure
+
+    epochs = [row for row in history if row.get("event") == "epoch"]
+    figure, axis = plt.subplots(figsize=(8, 4), layout="constrained")
+    for role, label in (("train", "Training"), ("validation", "Validation")):
+        axis.plot([row["epoch"] for row in epochs], [row[role]["data_loss"] for row in epochs],
+                  ".-", label=label)
+    axis.set(xlabel="Epoch", ylabel="Normalized MSE")
+    axis.legend()
+    save_figure(figure, output / "loss_curves")

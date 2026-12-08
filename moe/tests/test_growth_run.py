@@ -106,7 +106,7 @@ def test_monitor_only_cached_growth_resume_matches_continuous(tmp_path):
                    "min_samples": 4},
         "training_probe_batches_per_product": 1,
     }}}
-    _, _, _, options = _settings(config, "pretrain")
+    _, _, _, options = _settings(config, "finetune")
     torch.manual_seed(11)
     initial = ContinualMethaneMoE(
         latent_dim=1, initial_num_experts=1, expert_hidden_dims=(),
@@ -126,7 +126,7 @@ def test_monitor_only_cached_growth_resume_matches_continuous(tmp_path):
         criterion = MoELoss(label_normalization=model.label_normalization)
         return fit_with_growth(
             model, provider, criterion, (train, validation), {}, None, config, current_options,
-            "pretrain", checkpoint, None, torch.device("cpu"), None, directory,
+            "finetune", checkpoint, None, torch.device("cpu"), None, directory,
             [] if checkpoint is None else list(checkpoint["progress"]["history"]),
             {"train": train.dataset.provenance, "validation": validation.dataset.provenance},
         )
@@ -171,11 +171,11 @@ def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
     def fit(directory, mode):
         config = deepcopy(base)
         config["training"]["common"]["growth"]["mode"] = mode
-        _, _, _, options = _settings(config, "pretrain")
+        _, _, _, options = _settings(config, "finetune")
         model = deepcopy(initial)
         return fit_with_growth(
             model, CachedProvider(), MoELoss(label_normalization=model.label_normalization),
-            (train, validation), {}, historical, config, options, "pretrain", None, None,
+            (train, validation), {}, historical, config, options, "finetune", None, None,
             torch.device("cpu"), None, directory, [],
             {"train": train.dataset.provenance, "validation": validation.dataset.provenance},
             historical_panels={"synthetic_history": historical},
@@ -205,7 +205,7 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
                    "min_samples": 4, "min_validation_samples": 4, "min_replay_samples": 4,
                    "min_time_periods": 1, "min_contexts": 2},
     }}}
-    _, _, _, options = _settings(config, "pretrain")
+    _, _, _, options = _settings(config, "finetune")
     torch.manual_seed(29)
     initial = ContinualMethaneMoE(
         latent_dim=1, initial_num_experts=1, expert_hidden_dims=(),
@@ -252,7 +252,7 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
             restore_encoder(provider, checkpoint)
         return fit_with_growth(
             model, provider, MoELoss(label_normalization=model.label_normalization),
-            (train, validation), {}, historical, config, current_options, "pretrain", checkpoint,
+            (train, validation), {}, historical, config, current_options, "finetune", checkpoint,
             None, torch.device("cpu"), None, tmp_path / "accepted",
             [] if checkpoint is None else list(checkpoint["progress"]["history"]),
             {"train": train.dataset.provenance, "validation": validation.dataset.provenance},

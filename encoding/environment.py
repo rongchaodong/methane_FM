@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from time import perf_counter
 
 import netCDF4
 import numpy as np
@@ -36,6 +37,7 @@ class Environment:
         self._static = {}
         self.read_bytes = 0
         self.read_calls = 0
+        self.read_profile = None
         with netCDF4.Dataset(self.path) as file:
             file.set_auto_mask(False)
             if file.schema_version != SCHEMA_VERSION:
@@ -117,11 +119,20 @@ class Environment:
             return self.soil_ids[sorted_rows]
         if name in self._static:
             return self._static[name][sorted_rows]
-        return self._open()[name][sorted_rows]
+        if self.read_profile is None:
+            return self._open()[name][sorted_rows]
+        started = perf_counter()
+        values = self._open()[name][sorted_rows]
+        self.read_profile["metadata_seconds"] += perf_counter() - started
+        self.read_profile["metadata_calls"] += 1
+        self.read_profile["metadata_values"] += values.size
+        self.read_profile["metadata_returned_bytes"] += values.nbytes
+        return values
 
-    def _locations(self, rows):
+    def _locations(self, rows, *, metadata=True):
         unique, inverse = np.unique(rows, return_inverse=True)
-        result = {name: self._take(name, unique) for name in SOIL_METADATA}
+        names = SOIL_METADATA if metadata else ("era5_index", "coarse_index")
+        result = {name: self._take(name, unique) for name in names}
         soil = self._take("soil_continuous", unique)
         soil_valid = self._take("soil_continuous_valid", unique).astype(bool)
         coarse = result["coarse_index"]
@@ -159,6 +170,11 @@ class Environment:
             keys, chunks, requests = keys[order], chunks[order], requests[order]
             gaps = (np.diff(keys) > 1) | (np.diff(keys // self._time_blocks) != 0)
             boundaries = np.r_[0, np.flatnonzero(gaps) + 1, len(keys)]
+            profile = self.read_profile
+            if profile is not None:
+                profile["dynamic_chunk_payload_bytes"] += (1 + np.count_nonzero(np.diff(keys))) * (
+                    cell_chunk * day_chunk * (len(DYNAMIC) * np.dtype(np.float32).itemsize + 1))
+                profile["dynamic_requested_bytes"] += int(n_days[cells >= 0].sum()) * (len(DYNAMIC) * 4 + 1)
             file = self._open()
             field, mask = file["dynamic"], file["dynamic_valid"]
             for left, right in zip(boundaries[:-1], boundaries[1:]):
@@ -169,7 +185,10 @@ class Environment:
                 rows = cells[ids]
                 x, y = int(rows.min()), int(begin.min())
                 rectangle = (slice(x, int(rows.max()) + 1), slice(y, int(stop.max())))
+                start = perf_counter() if profile is not None else None
                 block, bits = field[rectangle], mask[rectangle]
+                if profile is not None:
+                    profile["dynamic_read_seconds"] += perf_counter() - start
                 self.read_bytes += block.nbytes + bits.nbytes
                 self.read_calls += 2
                 offsets = np.arange((stop - begin).max())

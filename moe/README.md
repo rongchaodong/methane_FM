@@ -1,6 +1,6 @@
 # Continual Mixture of Response Experts
 
-同一个模型估计 Emission 和 Uptake，分别对应自然甲烷排放与 upland 土壤甲烷交换。默认输入 \(X\) 是 baseline 已定义的 103 维 Raw Features。冻结的 Random、JEPA、Autoencoder 以及自定义固定维度缓存也可作为 Feature Provider。共享预测器、专家、两个 Router、Signature 和 anchor 均按实际输入维度构建。`ContinualMethaneMoE` 对同一输入计算共享基础预测 \(b(X)\in\mathbb R^2\)、各专家的残差 \(r_k(X)\in\mathbb R^2\)，以及每个任务单独的路由
+同一个模型估计 Emission 和 Uptake，分别对应自然甲烷排放与 upland 土壤甲烷交换。默认输入 \(X\) 是 Raw103D 与冻结 Temporal Physics AE32D 的拼接。冻结的 Random、JEPA、Autoencoder 以及自定义固定维度缓存也可作为 Feature Provider。共享预测器、专家、两个 Router、Signature 和 anchor 均按实际输入维度构建。`ContinualMethaneMoE` 对同一输入计算共享基础预测 \(b(X)\in\mathbb R^2\)、各专家的残差 \(r_k(X)\in\mathbb R^2\)，以及每个任务单独的路由
 
 \[
 \pi_{q,k}(X)=\operatorname{softmax}_k\!\left(\frac{g_{q,k}(X)-\beta_q d_{k,q}(X)}{\tau}+m_k\right),
@@ -13,10 +13,11 @@
 
 ## Feature Provider 与 Query
 
+- `feature.kind: raw_global_temporal_physics` 在 CPU 从预聚合产品读取矩形 Raw103D 的空间统计，在 GPU 执行冻结 FP32 的 5 km 像元编码并拼接成 135D。GRU micro-batch 单独设置。观测 Point Query 沿用原生读取。
 - `feature.kind: raw` 直接调用 `baseline.features.RawDrivers`，不另写 Raw Feature Extraction。103 列及其单位尺度见根 README。`random`、`jepa`、`autoencoder` 复用 baseline 的冻结特征来源；`custom` 要求固定维度、定义、归一化与预处理哈希，仅支持已有缓存。未设置 `feature` 时保留原 `encoder` JEPA 入口和已有 128 维 debug 对照。
 - 每个 checkpoint 固定 Provider、列定义、归一化、输入维度、权重与环境文件身份，以及对应 SHA-256。恢复时逐项核对，不允许跨不兼容输入定义继承模型、Router 或 Signature。
 - `data.gather_mode: history_and_query_window` 供 Raw 与 Recurrent Encoder 使用。日 Query 读取当日及其之前 90 天，月 Query 读取全月及月初前 90 天；UTC 左闭右开。旧 128 维 Cross Attention 仍使用其历史 Gather 设置。
-- `data.baseline_manifest_dir` 选择 Task 6B 固定 TEM Daily 10% 空间采样和完整 Monthly、Observation 清单；Task 1 的全量 `moe/runs/splits-v3` 保持原样。`data.cache_paths` 按产品指向已有 baseline Raw Cache，严格核对清单、列定义与缓存身份。相同 Chamber Query 的在线 Raw 与 FP16 缓存最大绝对差为 0.000643。
+- `data.baseline_manifest_dir` 和按产品的 `data.cache_paths` 用于重用历史观测 Raw Cache。Simulation 读取固定成员、预聚合环境数据和 5 km NC，特征在每个 batch 内生成。
 - `moe_debug.yaml` 可复现原先 128 维 Cross Attention baseline。其第 4 轮 `jepa_loss=0.0142367887`，含方差惩罚的最低总损失在第 3 轮。旧模型支持 `history` 和 `query_window`。设置 `centers` 可重放该 checkpoint 原先的空间选择。新配置默认 `intersects`，读取与矩形有正面积相交的原生像元，每轴完整宽度最多 2°。
 - MoE 的正常训练和候选适配均固定 Provider。在线和默认 Cache 用 FP32 生成特征，可独立设置缓存精度；MoE 可用 FP32、BF16 或 FP16。[原 JEPA 训练入口](../encoding/README.md)
 
@@ -32,26 +33,22 @@ d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^
 
 ## 归一化、Loss 与验证
 
-按任务从固定 Training 分区计算总体均值与标准差。全量模拟直接合并 Task 1 扫描位图时逐 tile 累计的精确矩，观测使用固定的 Training 标签。统计使用每条有效标签一次，检查均值有限和标准差大于 `1e-8`。
+从新模拟清单的有效 Training 标签计算总体矩，Validation 只用于完整评估。按任务归一化后，每条 Simulation 标签以相同权重进入 MSE，混合 batch 不做分产品或分任务平均。训练末尾的部分 batch 按实际容量缩放其 optimizer 目标，epoch 报告汇总真实样本平均值。观测历史配置继续使用其原有的任务与来源 reduction。
 
-| 全量模拟 Training | 样本数 | Mean | Std |
+| Simulation Training | 样本数 | Mean | Std |
 | --- | ---: | ---: | ---: |
-| Emission | 694,352,596 | 131.356484 | 324.594291 |
-| Uptake | 27,773,015 | −0.595501 | 2.062101 |
+| Emission | 67,026,589 | 136.096510 | 329.496064 |
+| Uptake | 26,897,039 | −0.606591 | 2.080654 |
 
-Task 6B 采样清单的模拟 Training 则有 TEM Daily 69,422,600、TEM Monthly 25,493,064、MeMo 2,279,951 条。联合任务尺度固定为 Emission `mean=134.775510, std=347.198560`，Uptake `mean=-0.595501, std=2.062101`；与 Task 1 全量 Emission 尺度不同，二者的 Cache 与 checkpoint 不可混用。batch 512 按原生 shard 分批的计划每轮更新分别为 136,229、49,810、4,461，任务和来源 Loss 权重均为 1.0；这是清单预算，本次未启动 Simulation 训练。实际运行的按产品/任务样本、更新次数及权重记录在 `metrics.jsonl`。
-
-模型和 Expert Matching 使用归一化输出 `(y - mean_task) / std_task`。验证和 `model.eval().predict_physical(latent)` 使用 `y_norm * std_task + mean_task`。默认 Loss 是归一化 MSE，Huber 可显式选择。每个 batch 先按有效 mask 与样本权重计算每个任务 × 来源的风险，再乘上 `task_weights` 与 `source_weights` 求和。两个任务的默认权重均为 1.0。TEM 的日排放和月氧化分别计损失。Replay、蒸馏、专家匹配和候选比较沿用同一个标签尺度。
-
-验证按任务、来源 × 任务、产品报告物理单位 RMSE、MAE、R² 和归一化 MSE。每条样本等权的指标之外，观测验证还给出站点等权的 `site_equal` 指标，各站点先在站内平均。模型选择使用配置指定的 `weighted_normalized_mse`，即对应权重方案下的任务 × 来源归一化 MSE 加权和。训练目标中启用的 Huber、蒸馏、Replay、均衡和物理正则项各自记录。
+验证将预测还原为物理通量并报告各任务和产品的 RMSE、MAE、R²。Simulation 的 Best Checkpoint、ReduceLROnPlateau 和 Early Stopping 共用完整 Validation 的逐样本归一化 MSE。观测验证还支持站点等权指标。
 
 源校准和物理约束默认权重为零。可选源校准按来源和任务在归一化空间计算仿射变换。符号约束用物理零点，惩罚按任务标准差缩放。启用 `physical_response_weight` 时，在线 batch 须包含可信的 `physical_response[task]["reference"]` 和可选 `weights`，形状与 `environment["values"]` 一致。Recurrent 模式的 `[K, driver]` 原生行可被多条 Query 共用，参考值须采用相同布局并对应对这些 Query 预测总和的导数。参考值单位为通量率除以驱动的原始物理单位，输入导数经过冻结 JEPA，再乘任务标准差。
 
 ## 训练阶段
 
-1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。每条 TEM / MeMo 标签用原生支持的 Query 预测通量率，全量训练维持 Task 1 的 tile 和 batch 顺序规则。
+1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。TEM 和 MeMo 用原生矩形支持预测通量率。训练按全池不放回的固定 epoch 计划，默认 monitor-only。
 2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。仅观测的独立实验须用 `--from-scratch`，按观测 Training 拟合尺度并标记 `observation_from_scratch`。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
-3. **Continual Growth** 可在 Pretraining、Finetuning 和 Continual 阶段启用。正常更新经过配置的 optimizer steps warm-up 后，按固定 Training Probe 的 MSE 监测；多个窗口的相对改善不足只触发评估。候选难例需有足够样本、多个时间段与环境上下文，检查残差符号和环境离散度，再按最近的输入 Signature 选 Parent。环境距离与 Response Fingerprint 是辅助证据。无标签时不判断新的甲烷响应机制。
+3. **Continual Growth** 在 Simulation 用完整 Validation 的 MSE 监测。观测阶段经过 optimizer warm-up 后用固定 Training Probe 的 MSE 监测，多个窗口的相对改善不足只触发评估。候选难例需有足够样本、多个时间段与环境上下文，检查残差符号和环境离散度，再按最近的输入 Signature 选 Parent。环境距离与 Response Fingerprint 是辅助证据。无标签时不判断新的甲烷响应机制。
 
 `growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
 
@@ -81,52 +78,123 @@ v3 的 Training、Validation、Testing 分别有 4,313／1,247／1,276 条 Chamb
 
 TEM 两份产品的有效格均使用原纬度和经度各加 0.25°，经度归一到 [−180°, 180°)。Monthly 原纬度 90° 的行是空边界，若出现有效标签会报错。原始数组索引保持对应，支持窗口仍为 0.5° × 0.5°。MeMo 使用自己的原生格心。`GridProduct.physical_lat` 指示可生成物理 Query 的纬行。全量时间划分的三个产品位图 SHA-256 与 v2 逐一相同，原生训练及验证成员保持一致。按新格心计算，Monthly 两个分区各占用 937 个 5° 空间块，旧坐标下各为 942 个。 [地理控制点和候选证据](../encoding/README.md#task-6a-地理配准与批序验收)
 
-## 全量模拟与固定划分
+## Simulation 固定划分与覆盖
 
-- 正式配置 `simulation_mode: full` 使用 1979 年起全部可用的合法网格标签。默认 `simulation_split_mode: temporal` 按产品将末段约 20% 的整年划给 Validation，前段用于 Training。当前 TEM 日排放留出 2011–2018，TEM 月氧化留出 2013–2020，MeMo 留出 2006–2009。可用 `simulation_split_mode: spatial` 恢复全球共享 5° 空间块的 80/20 划分，同样遍历全部有效标签。模拟阶段只有 Training 和 Validation。
-- 清单记录 native tile、有效标签数、位图偏移和 SHA-256。训练按需读取 tile，打乱 shard 和 shard 内的连续 128-batch 区间。每个完整 epoch 覆盖全部 Training 和 Validation。旧 batch 8 方案需要约 9,027 万次更新；当前默认 batch 512 按原生 shard 计算为 TEM Daily 1,356,827、TEM Monthly 49,836、MeMo 4,454，合计 1,411,117 次计划更新。每批属于同一产品，数据仍按原始频率进入 optimizer，未引入复杂任务平衡。
-- `log_interval_steps` 默认 0，启用后步级记录写入 `metrics.jsonl`。固定 K 的 `validation_interval_steps` 与 `checkpoint_interval_steps` 分别控制步间选型和保存；默认 16 个固定 Validation batch/产品作为步间选型面板，epoch 末仍报告完整 Validation。Growth 模式每个配置的成功 optimizer step 间隔评估固定 Training Probe，候选使用单独固定 Validation panel，epoch 末仍扫描完整 Validation。游标、累计统计、RNG 与 Growth 状态可从 `last.pt` 恢复。
-- 1979 年初按 `simulation_daily_start: '1979-01-01'` 截断历史，使用当期动态数据和可用静态变量。全日缺失动态时 Encoder 提供显式缺失表示。缺少所需的日驱动年度文件会报告路径。
-- `samples_per_simulation_source` 仅在 `simulation_mode: debug` 下决定候选上限。独立的 [moe_debug.yaml](configs/moe_debug.yaml) 用于小规模运行。
+| 产品 | 可映射有效 Training | 实际 Training | 固定 Validation | 保留位置 Training／Validation |
+| --- | ---: | ---: | ---: | ---: |
+| TEM Daily | 670,191,152 | 67,026,589（10.0011%） | 120,050（每位置最多 2 日） | 60,032／60,025 |
+| TEM Monthly | 24,617,088 | 24,617,088 | 60,336（每位置 1 月） | 60,336／60,336 |
+| MeMo Monthly | 2,279,951 | 2,279,951 | 11,943（每位置 1 月） | 11,943／11,943 |
+
+三产品在各角色均覆盖全部可映射的合法位置。Training 和 Validation 使用各产品的不重叠年份，模拟阶段只创建这两个角色。清单按原生位置、时段与已转换标签发布，保存成员文件 SHA-256。seed 42 生成全池排列，每个 epoch 取互斥的 200 万成员，末轮取余数。批处理在轮内最多 64 批的块中将相邻的同年 Query 放在一起并打乱批序。已提交的检查点保留当前轮顺序 SHA-256、批游标、累计访问数量、优化器及 RNG。验证使用相同的固定成员和顺序。
+
+| 产品 | 无映射 Training | 无映射 Validation |
+| --- | ---: | ---: |
+| TEM Daily | 2,416,528（3.48%） | 4,290（3.45%） |
+| TEM Monthly | 875,976（3.44%） | 2,147（3.44%） |
+| MeMo Monthly | 0 | 0 |
+
+TEM Daily 和 TEM Monthly 的原生经纬度均表示西南边界，两轴各加 0.25° 得到 Query 格心。月文件的 90° 行是空填充。五个相隔多年的月份逐格对照后，两个产品的有效掩膜均一致。MeMo 原生轴已经是格心。独立 GDAL 投影和原始 GeoTIFF 掩膜复核覆盖 74,426 个合法矩形。
+
+5 km NC 收录六项 SoilGrids 共同有效的像元。TEM Daily 无映射的 2,145 个位置中，28 个超出栅格，1,972 个六项均缺，133 个缺至少一项，12 个六项分别存在但无共同有效像元。TEM Monthly 无映射的位置有 2,147 个。两产品各有 2,137 个无映射位置位于 |纬度| ≥60°。尼加拉瓜两个内陆格主要缺 Bd。 [全球图](runs/simulation-coverage-performance-v2/audit/coverage-global.png) · [区域放大](runs/simulation-coverage-performance-v2/audit/coverage-regions.png)
+
+TEM Daily 无映射 Training 标签有 181,039 条为正排放。最高值 132.7 mg CH₄ m⁻² day⁻¹，原训练集第 95 百分位为 614。获批排除后，Training 中位数由 42.2 增至 46.1，零值由 17.64% 降至 14.94%。正式清单有 93,923,628 Training 和 192,329 Validation，规划 47 轮、45,882 次 optimizer 更新。完整清单保留，筛选后的位置、时段和标签仍可追溯到原始成员。 [正式清单与统计](runs/simulation-nc-covered-v1/statistics.json) · [完整审计](runs/simulation-coverage-performance-v2/audit/coverage.json) · [排除位置](runs/simulation-nc-covered-v1/exclusions/audit-unmapped-locations.csv)
+
+## 预聚合环境产品
+
+统一入口为 `preprocessing.rectangular_environment`。在完整环境 NC 的可用日历上，按和 TEM、MeMo 相同的矩形范围计算空间聚合。ERA5 对相交的原生 0.25° 格点每变量、每天等权。SoilGrids 用相交的 5 km 原生像元逐变量取均值，粗静态类别按有效格点计比例。在紧凑 NC 覆盖之外所需的原生值只在这次预处理读取。网格索引为缺少有效 NC 映射的位置标记 `-1`。
+
+产品位于 `/common/users/rd1281/methane_data/environment/` 下的 `environment_05deg_v1` 与 `environment_1deg_v1`。各目录保存位置优先的 `dynamic.npy`、60 列 `static.npy`、年度浓度、对应 validity mask、日期和网格索引。训练使用原 RawDrivers 计算 Current、History 1–7 和 History 8–90 的统计量。年度变量按可见的已结束自然年使用。AE 继续读取原 5 km 环境 NC 和原冻结权重。
+
+| 分辨率 | Dynamic | Static | 年度浓度 | NPY 逻辑大小 |
+| --- | ---: | ---: | ---: | ---: |
+| 0.5° | 65,867 × 17,167 × 5 | 65,867 × 60 | 47 × 2 | 23.77 GB |
+| 1° | 17,826 × 17,167 × 5 | 17,826 × 60 | 47 × 2 | 6.43 GB |
+
+两套产品均覆盖 1979-01-01 至 2025-12-31。一次性预处理使用 NC 中的 245,724 个原生 ERA5 格点，并从原始文件读取额外 48,141 格。所有可用矩形的五项逐日动态均有至少一个有效原生格点。静态场保留缺测标志，例如 0.5°／1° 的 `clelev` 分别有 5,531／1,473 个位置缺失。两套产品累计预处理用时 23 分 36 秒。`metadata.json` 列出各文件大小、SHA-256 和逐变量覆盖。
+
+```bash
+./run_simulation.sh environment --workers 6
+./run_simulation.sh environment --verify
+```
+
+预处理按时间块写入可恢复的顺序文件并校验，完成后按位置生成连续历史数组。中断后执行同一生成命令即可继续。正式 checkpoint 保存清单和预聚合环境产品身份。
+
+### 预聚合后的验收
+
+78 个真实产品 Query 和两个完整环境日历探针共比较 8,240 个特征值。Raw103D 最大绝对差为 3.58e-7，日尺度的有效掩膜和按 FP32 比较的空间均值一致。正式三产品面板包含跨年历史、闰日、长短月份、沿海、高纬和部分缺土像元。 [逐特征误差](runs/simulation-rectangular-environment-v1/consistency/raw-consistency.csv)
+
+RTX 5000 Ada 上以 batch 2048、4 workers、prefetch 2、micro-batch 1024 测试。矩形 NPY 通过随机访问提示减少短窗口预读。12 批同成员的 Raw-only 为 4,724.8 样本/s，AE-only 为 880.6 样本/s，完整 135D 从原生读取的 252.9 提升至 720.5 样本/s。混合 Validation 达到 826.6 样本/s。完整路径的 Training DataLoader 平均等待为 2.38 秒，CPU 峰值 6.42 GiB，CUDA 峰值分配 2.27 GiB，GPU 利用率 16.2%。 [分阶段 Benchmark](runs/simulation-rectangular-environment-v1/benchmark-summary.csv)
+
+各产品另用 8 批配对测试完整 135D。TEM Daily 从 254.6 提升至 764.9 样本/s，TEM Monthly 从 274.0 提升至 721.3，MeMo 从 307.2 提升至 793.9。混合面板的 5 km NC 读取仍占主要时间。NFS 计数按挂载统计，会随页缓存及共享 I/O 负载变化。固定同一批 32,768 个成员与 16 次 optimizer 更新时，8192 读取批得到 742.7 样本/s，2048 读取批为 720.8。CPU 峰值由 6.24 增至 8.35 GiB。正式配置使用 2048。
+
+系统调用跟踪核对了 247 个原始环境文件，矩形训练诊断运行只读取预聚合环境和 5 km NC。三产品短跑的冻结 Encoder、Validation 状态、checkpoint 恢复及成员顺序均通过。全仓 CUDA 回归 165 项通过。按实测混合面板外推，每轮 200 万条约 46.3 分钟，完整 Validation 约 3.9 分钟，47 轮总计约 39.25 小时。 [文件访问核对](runs/simulation-rectangular-environment-v1/io-verification.json) · [GPU 短跑](runs/simulation-rectangular-environment-v1/gpu-smoke/correctness.json)
 
 ## 观测划分和 Replay
 
 - `observation_split_mode: temporal` 在每一个 FLUXNET 站按日、每一个 Chamber 站按去重后的月对有效标签排序。同一个日期或月份的记录一起进入一组。有至少三个时段时站内按连续的约 60% / 20% / 20% 划分，按有效时段数取整并保证各集合都有时段。各站时间边界独立。默认 `observation_short_sites: train_only` 将一至两个有效时段的站点留在 Training。可选 `train_validation` 对两个时段各留一个训练和验证，或设为 `exclude`。可用 `observation_split_mode: spatial` 恢复按站点末次记录时间排序的 Site Split。
 - 同一标签或精确 Query 的跨集合副本保留在最严格的留出集合。单站时间支持有重叠时数据审计报错。审计记录各集合站点数、重叠站点、最近大圆距离、共享空间块和研究编号。站内划分的相同站点最近距离可为零。
-- `data.split_seed` 控制划分随机性，`training.common.training_seed` 控制训练随机性。默认 v3 清单在 `moe/runs/splits-v3`。启动时断言清单哈希、分区角色、成员数、full/debug 模式、模拟位图及源文件版本。v2 清单留在历史目录。
+- `data.split_seed` 控制划分随机性，`training.common.training_seed` 控制训练随机性。默认 v3 清单在 `moe/runs/splits-v3`。启动时核对清单哈希、分区角色、成员数及相应源文件版本。v2 清单留在历史目录。
 - 初始微调使用 `initial_observation.json`。新 cohort 设置 `training.continual.data.observation_cohort` 和数据范围。时间模式下同站新批次须晚于已冻结记录，空间模式下历史站点沿用原集合。两种模式都保护原 Testing 标签和 Query。Replay 监督来自冻结的历史 Training，历史 Validation 单独供 Growth 验收，Testing 保留在原清单。
-- 离线审计按来源和划分报告原始量、有效量、正负零、缺测、过滤原因及分布。全量模拟另外记录各年精确计数、公历有效槽位、完整 pass 的 steps 和位图大小。模拟分位数使用小样本近似，其余统计和训练覆盖来自全量扫描。
-- TEM 月氧化沿用土壤汇的有符号物理定义，固定 `sign=1`。全量 Training 检查得到 14,984,783 负、873 正、10,507,408 零。Validation 的符号分布仅作为留出统计输出。
+- 离线审计按来源和划分报告原始量、有效量、正负零、缺测、过滤原因及分布。Simulation 统计记录原始槽位和缺测、逐年成员、位置覆盖、实际抽样比例、计划 steps 以及按产品和任务的精确 Training 矩。
 
 ## 配置和启动
 
 在仓库根目录运行，需要项目的 `fm` 环境和 [encoding/requirements.txt](../encoding/requirements.txt) 中的依赖。
 
-使用 `--prepare-data` 生成或核验清单并在标准输出查看统计。指定上阶段的 `--checkpoint` 时同时检查 Replay 来源和跨阶段交集。
+默认 [moe.yaml](configs/moe.yaml) 使用固定 K=4 的 monitor-only 训练，Batch 2048，四个 CPU reader，prefetch 2、pinned memory 和 Encoder micro-batch 1024。AdamW 的学习率为 `3e-4`，weight decay 为 `1e-4`，MoE 为 BF16，Encoder 为 FP32。ReduceLROnPlateau 的 factor 是 0.5，scheduler patience 为 2，Early Stopping patience 为 5，训练和采样 seed 均为 42。每轮完整评估固定 Validation，关闭持久化特征缓存、Replay 与 Distillation。
 
-~~~bash
+```bash
 conda activate fm
-python -m moe.train --config moe/configs/moe.yaml --stage pretrain --prepare-data
-python -m moe.train --config moe/configs/moe.yaml --stage finetune --prepare-data
-python -m moe.train --config moe/configs/moe_debug.yaml --stage pretrain --prepare-data
-~~~
+./run_simulation.sh prepare
+./run_simulation.sh coverage
+mkdir -p log
+nohup ./run_simulation.sh train > log/moe-simulation.log 2>&1 &
+```
 
-切换划分或数据版本前，将相应 YAML 的 `data.split_manifest_dir` 设为新目录，再运行对应 `--prepare-data` 命令。已保存的清单和位图可用于继续之前的训练。
+中断后恢复同一运行目录。
 
-默认 [moe.yaml](configs/moe.yaml) 使用 103 维 Raw、batch 512、BF16、monitor-only Growth 和 Task 1 原全量清单。可用 `training.finetune.data.observation_site_ids` 或 `observation_date_range` 为后续 cohort 留出范围，并为实验指定独立的 `data.split_manifest_dir`。Continual 运行需要唯一的 cohort ID 与新增观测范围。本次没有启动全量 Simulation Training。
+```bash
+nohup ./run_simulation.sh resume >> log/moe-simulation.log 2>&1 &
+```
 
-~~~bash
-python -m moe.train --config moe/configs/moe.yaml --stage pretrain
-python -m moe.train --config moe/configs/moe.yaml --stage finetune \
-  --checkpoint moe/runs/pretrain/best.pt
-python -m moe.train --config moe/configs/moe.yaml --stage finetune --from-scratch
-python -m moe.train --config moe/configs/moe.yaml --stage continual \
-  --checkpoint moe/runs/finetune/best.pt
-~~~
+`prepare` 打印原文件、输入统计、逐年计数和训练计划，同时更新 `statistics.json` 和 `statistics.csv`。预训练每 100 次成功的 optimizer 更新保存 `last.pt`，完整验证后保存指标及最佳权重。可在 `train` 或 `resume` 后传入相同的自定义运行目录。使用 `SIMULATION_CONFIG` 可指定配置，`coverage` 核对正式清单的覆盖报告。观测可独立运行 `python -m moe.train --config moe/configs/moe.yaml --stage finetune --prepare-data`。
 
-用 `--resume <run_dir>/last.pt` 从同一阶段已保存的游标继续，训练有效配置须匹配。`--checkpoint` 启动新阶段，同一 lineage 的 Feature Provider、输入语义和已有 MoE 拓扑必须匹配。不同阶段的训练设置按 common 再按该阶段合并。可用 `--output-dir` 指定实验目录。CUDA 支持 `mixed_precision: fp32`、`fp16` 或 `bf16`，调试配置默认 CPU FP32。
+### 预聚合之前的 RTX 5000 Ada 验收
 
-`effective_config.json` 与 checkpoint 记录合并后的设置、Feature Definition、归一化来源与上阶段 checkpoint 哈希。Checkpoint v5 保存动态专家数量、持久 ID、父子关系、Router mass、FP64 Signature、optimizer、RNG、Teacher、plateau 历史和 cooldown。v3/v4 仅作旧权重读取兼容；完整恢复须匹配当前清单和特征谱系。
+`fm` 的真实 CUDA 短跑使用三个产品的 96 条 Training、36 条 Validation，batch 24。第 1 步保存并恢复后的模型、optimizer 和轮内顺序与连续短跑逐位一致。Validation 前后模型、Router、Signature 一致，冻结 Encoder 的参数与 buffer 一致。短跑 MSE 为 Training 3.03112、Validation 0.149879，K 保持 4。检查点、每产品与任务指标及曲线见 [真实短跑](runs/simulation-global-physics-gpu-validation/continuous/metrics.jsonl)。
+
+6 个真实观测点覆盖 NC、部分土壤缺失的原址 fallback 和全部土壤缺失的原址 fallback。在线 Raw 与历史 FP16 Raw Cache 的最大绝对差是 0.000962，在线 embedding 与对应观测下游缓存的差是 0.000280。13 个真实矩形的 Raw 与原生直读一致，embedding 与独立 `FrozenQueryEncoder` 的最大绝对差是 0.000385。该矩形面板涉及 1,677 个像元与 Query 的组合，实际只计算 1,254 个独立像元年，并从原 ERA5 文件读取紧凑 NC 索引之外的 9 个原生 ERA5 像元年。全仓 CUDA 回归 161 项通过。 [逐项验收](runs/simulation-global-physics-gpu-validation/correctness.json)
+
+| Batch | TEM Daily 样本/s | TEM Monthly 样本/s | MeMo Monthly 样本/s |
+| ---: | ---: | ---: | ---: |
+| 512 | 23.14 | 23.85 | 19.44 |
+| 1024 | 41.90 | 45.96 | 26.48 |
+| 2048 | 72.12 | 65.87 | 42.52 |
+| 4096 | 89.62 | 84.61 | 63.39 |
+
+端到端结果包含两批有映射的真实成员，使用 4 个 reader、prefetch 1、pinned memory 和 1024 像元的 GRU micro-batch。CUDA 峰值分配为 1.94–3.38 GiB，峰值保留为 10.39–11.48 GiB，全部批量完成。环境读取和 DataLoader 等待占主要时间。首轮 2048 外推每 200 万条 Training 约 8.02 小时，按完整名义样本数计算 Validation 约 1.38 小时，遍历 Training Pool 约 16.24 天，计入 49 次 Validation 约 19.06 天。外推使用有映射面板的实测速率。 [历史分阶段 CSV](runs/simulation-global-physics-benchmark/benchmark.csv)
+
+2048 的四批复测覆盖各产品的首末 Training 年份，分别包含 7,544、7,536、5,944 个不同矩形。三个面板都有含部分或全部土壤变量缺失的原生 5 km 像元，矩形本身均有可编码像元。三产品实测 Training 为 68.81、68.10、84.54 样本/s，Validation 为 131.16、78.85、48.62 样本/s。按完整名义计数外推，单轮 Training 约 8.06 小时，Validation 约 0.55 小时，遍历 Training Pool 加上 49 次 Validation 约 17.45 天。两次验证面板外推差异反映了年份、位置和并行读入造成的吞吐波动。 [复测 JSON](runs/simulation-global-physics-benchmark-2048-recheck/benchmark.json) · [分阶段 CSV](runs/simulation-global-physics-benchmark-2048-recheck/benchmark.csv)
+
+预聚合前的在线路径利用覆盖审计生成的矩形像元索引，并合并 Raw 与 AE 的共同 ERA5 请求。相同 B2048 混合面板上，Raw 217.8、AE 692.8、完整 135D 206.1 样本/s，完整路径优化前为 104.7。DataLoader 主进程平均等待由 19.0 降至 9.4 秒。正式训练仍读取该空间索引，将其身份写入 checkpoint。 [优化前分解](runs/simulation-coverage-performance-v2/profile-before/benchmark.json) · [优化后分解](runs/simulation-coverage-performance-v2/profile-after/benchmark.json)
+
+| 同成员的 2048 批量，样本/s | Training 优化前 → 后 | Validation 优化前 → 后 |
+| --- | ---: | ---: |
+| TEM Daily | 68.81 → 241.03 | 131.16 → 372.43 |
+| TEM Monthly | 68.10 → 233.85 | 78.85 → 260.62 |
+| MeMo | 84.54 → 260.48 | 48.62 → 171.62 |
+
+12 批同成员混合面板上，4 个 reader、prefetch 1、2 和 4 分别达到 234.8、246.2 和 256.6 样本/s，8 个 reader、prefetch 1 为 115.2 样本/s。16 个 reader 在 570 秒内未完成。512、1024 和 2048 像元的 Encoder micro-batch 吞吐接近。推荐保留 optimizer batch 2048，使用 4 个 reader、prefetch 2、pinned memory 和 micro-batch 1024。混合 Validation 在该配置下实测为 305.8 样本/s。按假设筛后的计数外推，每轮 200 万条 Training 约 2.26 小时，Validation 约 10.5 分钟。47 轮约 4.76 天，实际速度随 NFS 负载变化。 [参数扫描和读放大统计](runs/simulation-coverage-performance-v2/benchmark-summary.csv)
+
+优化版在三个产品的 13 个真实矩形上逐元素复现了旧 135D 特征，和独立 `FrozenQueryEncoder` 的最大差为 0.0003854。三个产品的真实 GPU 短跑中，模型、optimizer 和成员顺序在中断恢复后与连续训练逐位一致。校验了冻结 Encoder 和 Validation 状态。全仓 CUDA 回归 162 项通过。 [优化版验收](runs/simulation-coverage-performance-v2/gpu-smoke-check/correctness.json)
+
+```bash
+python -m moe.simulation_benchmark profile --config moe/configs/moe.yaml \
+  --coverage-dir moe/runs/simulation-nc-covered-v1/coverage \
+  --output-dir /tmp/methane-simulation-profile --workers 4 --prefetch 2 \
+  --batch-sizes 2048 --batches 12 --optimize
+```
 
 ### 同成员架构对照与 Testing
 
@@ -151,19 +219,19 @@ python -m moe.compare --model fixed_k_moe --comparison-scope independent_product
   --output-dir moe/runs/task3/chamber-fixed --test
 ~~~
 
-其余三组将 `--model` 改为 `raw_mlp`、`raw_deep_mlp`、`parameter_matched_mlp`，使用相同产品与预算。若要在原 Task 1 全量清单上直接跑 MoE，使用上面的 `moe.train --stage pretrain` 命令和独立输出目录。独立 Testing 入口为 `python -m moe.evaluate --config moe/configs/moe.yaml --checkpoint <run>/best.pt`。Growth 评估前须在配置中定标 `min_relative_improvement`、`min_effect_size`、`complexity_penalty`、`max_historical_degradation`、`min_improved_fraction` 及必要支持阈值；当前 `null` 值不会触发正式自主接纳。
+其余三组将 `--model` 改为 `raw_mlp`、`raw_deep_mlp`、`parameter_matched_mlp`，使用相同产品与预算。同成员架构对照使用历史观测分区。独立 Testing 使用 `python -m moe.evaluate --config <feature-config> --checkpoint <run>/best.pt`。Growth 评估前须在配置中定标 `min_relative_improvement`、`min_effect_size`、`complexity_penalty`、`max_historical_degradation`、`min_improved_fraction` 及必要支持阈值；当前 `null` 值不会触发正式自主接纳。
 
 ### Embedding Cache
 
 配置 `data.cache_path` 为目录，`data.cache_dtype` 默认 `float16`。 `data.cache_export` 独立控制离线推理，含 `batch_sizes`、`block_rows`、`block_rows_by_product`、`num_workers`、`prefetch_factor`、`pin_memory`、`precision` 及 reader cache 上限。构建与恢复使用同一个命令。
 
 ~~~bash
-python -m moe.train --config moe/configs/moe.yaml --stage pretrain --build-cache
+python -m moe.train --config <observation-feature-config> --stage finetune --build-cache
 ~~~
 
 完成后设 `data.embedding_mode: cached` 开始相应阶段。构建只覆盖该阶段的固定 Training 和 Validation，可将多个阶段的 Query 存到同一兼容目录。不同历史池可在 `replay.simulation.data`、`replay.observation.data`、`growth_validation_data` 指定 `embedding_mode`、`cache_path`、`cache_dtype`。
 
-按年分片的 SQLite 缓存仍可构建和续写。JEPA 模式的冻结推理继续复用 Daily Spatial Embedding；Raw 模式直接用 baseline 的提取器和原有 Raw Cache。Task 6B 采样清单须明确设置 `baseline_manifest_dir`，缓存目录与清单成员严格一致，不能套用 Task 1 全量清单。
+按年分片的 SQLite 缓存仍可构建和续写。JEPA 模式的冻结推理继续复用 Daily Spatial Embedding；Raw 模式直接用 baseline 的提取器和原有 Raw Cache。历史观测 Raw Cache 用 `baseline_manifest_dir` 核对对应成员。
 
 在 RTX 5000 Ada 节点上推荐 4 个专用 Cache reader、每 worker 预取 1 块与 32 MiB NetCDF chunk cache。默认推理 batch / 读取块分别为 TEM 日 512 / 1,024、TEM 月 128 / 256、MeMo 月 64 / 192、FLUXNET 256 / 256、Chamber 128 / 128。较小的月度读取块让预取 worker 更容易并行。默认用 FP32 计算后存为 FP16。真实样本上 FP16 单独量化的最大绝对误差约 0.00055，使用 BF16 计算约 0.019。每个完整 TEM 日序列上的跨批复用可把空间日编码从 4,505 次降到 455 次。
 
@@ -181,7 +249,7 @@ python -m moe.train --config moe/configs/moe.yaml --stage pretrain --build-cache
 
 Task 4 可调用 `model.analyze(features, growth_history=(checkpoint.get("growth") or {}).get("history", []))`，分别返回 Emission/Uptake 的 dominant expert ID、routing weights、entropy、每专家物理单位 residual 与实际加权贡献、shared base、最终预测、FP64 Signature、固定 reference anchors、归一化和物理单位 Response Fingerprint。反归一化时均值只加在 shared base，贡献之和等于最终预测。
 
-### 本轮真实短跑与性能
+### 历史 JEPA 短跑与性能
 
 真实 Chamber 既有 FP16 Raw Cache，baseline Temporal Manifest SHA-256 `df44c6c062f2f4460d58e2e2d5f9c1790cbfbc6a3aa6ef4394f43fcaf603ec40`，全部五模型均为 CPU FP32、seed 42、AdamW、lr `3e-4`、batch 512、1 epoch；Training 4,313 条/9 次更新，Validation 1,247 条，Testing 1,276 条。两个任务权重和 Chamber 来源权重均为 1.0。下表是一次短跑的模型检查，不能据此判定架构优劣。
 

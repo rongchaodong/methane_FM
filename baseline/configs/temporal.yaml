@@ -1,12 +1,10 @@
 # Run from the repository root. Prepare the fixed manifest before fitting.
 scope: formal
 environment_config: encoding/configs/environmental_jepa.yaml
-source_manifest_dir: moe/runs/splits-v3
 manifest_dir: baseline/runs/manifests-v1
 output_dir: baseline/runs/temporal-v1
 cache_dir: baseline/runs/features-v1
 random_encoder_dir: baseline/runs/random-encoders-v1
-spatial_sampling_seed: 42
 encoder_seed: 42
 parameter_match_moe_config: moe/configs/moe.yaml
 jepa:

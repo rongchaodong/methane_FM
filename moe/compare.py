@@ -13,8 +13,6 @@ BASELINES = {"raw_mlp": "raw", "raw_deep_mlp": "raw_deep_mlp",
              "parameter_matched_mlp": "parameter_matched_mlp"}
 MOE_MODELS = {"fixed_k_moe", "growing_k_moe"}
 OBSERVATION_PRODUCTS = {"fluxnet", "chamber"}
-SIMULATION_PRODUCTS = {"tem_emission", "tem_uptake", "memo_uptake"}
-PRODUCTS = OBSERVATION_PRODUCTS | SIMULATION_PRODUCTS
 
 
 def _membership_audit(baseline_config, moe_config, product):
@@ -22,32 +20,22 @@ def _membership_audit(baseline_config, moe_config, product):
     from baseline.manifests import load_manifest
 
     baseline = load_manifest(baseline_config["manifest_dir"], product, verify_sources=False)
-    source_name = "simulation.json" if product in SIMULATION_PRODUCTS else "initial_observation.json"
-    source_path = Path(moe_config["data"]["split_manifest_dir"]) / source_name
+    source_path = Path(moe_config["data"]["split_manifest_dir"]) / "initial_observation.json"
     source = json.loads(source_path.read_text())
     if baseline["flux_unit"] != source["flux_unit"]:
         raise ValueError("Baseline and MoE flux units differ")
     left, right = baseline["products"][product], source["products"][product]
     if (left["task"], left["source"]) != (right["task"], right["source"]):
         raise ValueError("Baseline and MoE task or source definitions differ")
-    if product in SIMULATION_PRODUCTS:
-        source_ref = next((ref for ref in baseline["source_manifests"]
-                           if Path(ref["path"]).resolve() == source_path.resolve()), None)
-        if source_ref is None or source_ref["sha256"] != sha256(source_path.read_bytes()).hexdigest():
-            raise ValueError("Baseline sampled Simulation manifest has a different Task 1 source")
-        counts = {role: left["splits"][role]["stats"]["valid_labels"]
-                  for role in ("train", "validation", "testing")}
-        digest = sha256(json.dumps(left["splits"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    else:
-        counts = {}
-        for role in ("train", "validation", "testing"):
-            members = left["splits"][role]["members"]
-            if members != right["splits"][role]["members"]:
-                raise ValueError(f"Baseline and MoE {product} {role} members differ")
-            counts[role] = len(members)
-        digest = sha256(json.dumps([left["splits"][role]["members"]
-                                    for role in ("train", "validation", "testing")],
-                                   sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    counts = {}
+    for role in ("train", "validation", "testing"):
+        members = left["splits"][role]["members"]
+        if members != right["splits"][role]["members"]:
+            raise ValueError(f"Baseline and MoE {product} {role} members differ")
+        counts[role] = len(members)
+    digest = sha256(json.dumps([left["splits"][role]["members"]
+                                for role in ("train", "validation", "testing")],
+                               sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {"baseline_manifest_sha256": baseline["content_sha256"],
             "moe_manifest_sha256": source["content_sha256"], "members_sha256": digest,
             "counts": counts, "task": left["task"], "source": left["source"],
@@ -58,8 +46,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, choices=(*BASELINES, *sorted(MOE_MODELS)))
     parser.add_argument("--comparison-scope", required=True, choices=("independent_product", "cross_product"))
-    parser.add_argument("--product", choices=sorted(PRODUCTS))
-    parser.add_argument("--stage", choices=("pretrain", "finetune"), default="finetune")
+    parser.add_argument("--product", choices=sorted(OBSERVATION_PRODUCTS))
+    parser.add_argument("--stage", choices=("finetune",), default="finetune")
     parser.add_argument("--baseline-config", type=Path, default=Path("baseline/configs/temporal.yaml"))
     parser.add_argument("--moe-config", type=Path, default=Path("moe/configs/moe.yaml"))
     parser.add_argument("--training-seed", type=int, default=42)
@@ -84,9 +72,8 @@ def main(argv=None):
             or args.weight_decay < 0):
         parser.error("Invalid training budget or optimizer settings")
     if args.comparison_scope == "independent_product":
-        expected_stage = "pretrain" if args.product in SIMULATION_PRODUCTS else "finetune"
-        if args.product not in PRODUCTS or args.stage != expected_stage or args.checkpoint:
-            parser.error("Independent product comparisons require the product's pretrain or finetune stage")
+        if args.product not in OBSERVATION_PRODUCTS or args.checkpoint:
+            parser.error("Independent product comparisons require one observation product")
     elif args.product or args.model in BASELINES:
         parser.error("Cross-product comparisons require a MoE model and no product selection")
     if args.resume and args.checkpoint:
@@ -98,8 +85,7 @@ def main(argv=None):
 
     baseline_config = load_config(args.baseline_config)
     moe_config = load_config(args.moe_config)
-    if moe_config.get("feature", {}).get("kind") != "raw":
-        parser.error("This raw architecture comparison requires the 103-dimensional raw provider")
+    moe_config["feature"] = {"kind": "raw", "environment_config": baseline_config["environment_config"]}
     audit = (_membership_audit(baseline_config, moe_config, args.product)
              if args.comparison_scope == "independent_product" else None)
     if args.product:

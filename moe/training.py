@@ -22,8 +22,10 @@ from encoding.training import TrainingLog, check_run_directory, directory_lock, 
 
 from .cache import INFERENCE_DTYPES, STORAGE_DTYPES, build_embedding_cache
 from .checkpoint import load_checkpoint, restore_encoder, restore_model, restore_rng, save_checkpoint
-from .data import ADAPTERS, FLUX_UNIT, GATHER_MODES, GRID_PRODUCTS, _site_key, build_loaders, product_names
-from .encoder import ENCODER_OPTIONS, load_environmental_encoder, load_feature_provider
+from .data import (ADAPTERS, FLUX_UNIT, GATHER_MODES, GRID_PRODUCTS, MoEDatasetAdapter, ShardBatchSampler,
+                   _collator, _site_key, build_loaders, product_names)
+from .encoder import ENCODER_OPTIONS, load_environmental_encoder
+from .global_features import GLOBAL_FEATURE, load_feature_provider
 from .growth import GrowthManager
 from .model import (
     TARGET_TYPES,
@@ -34,6 +36,8 @@ from .model import (
     task_mask,
 )
 from .splits import DEFAULT_SPLIT_DIR, audit_summary, loader_partitions, stage_manifests, training_label_statistics
+from .simulation import (SAMPLES_PER_EPOCH, SIMULATION_DIRECTORY, SIMULATION_VERSION, require_rectangular_coverage,
+                         SimulationEpochSampler, prepare_simulation, simulation_audit, verify_simulation_members)
 
 
 def _device_and_amp(options):
@@ -87,6 +91,7 @@ def _make_criterion(options, model, device, initial=None):
         expert_weight=options.get("expert_weight", 0.0),
         min_utilization=options.get("min_utilization", 0.05),
         label_normalization=model.label_normalization,
+        sample_equal=options.get("sample_equal_loss", False),
     ).to(device)
     if initial is not None:
         # A new source starts with identity calibration; inherited parameters must be loaded by name.
@@ -148,19 +153,29 @@ class EpochMetrics:
         sources = criterion.sources(batch, len(terms))
         products = batch.get("product", sources)
         sites = batch.get("site_id", [None] * len(terms))
-        present = set()
-        present_products = set()
-        for row, task, source, product, site in zip(terms, types, sources, products, sites):
-            if not row[0]:
-                continue
-            name = TARGET_TYPES[task]
-            self.groups["task", name] += row
-            self.groups["source", source, name] += row
-            self.groups["product", product] += row
-            present.add(name)
-            present_products.add(product)
-            if self.site_metrics and site is not None and product not in GRID_PRODUCTS:
-                self.sites[source, name, product, _site_key(site)] += row[:6]
+        present, present_products = set(), set()
+        if criterion.sample_equal and not self.site_metrics:
+            membership = defaultdict(list)
+            for index, (task, source, product) in enumerate(zip(types, sources, products)):
+                name = TARGET_TYPES[task]
+                present.add(name)
+                present_products.add(product)
+                for key in (("task", name), ("source", source, name), ("product", product)):
+                    membership[key].append(index)
+            for key, indices in membership.items():
+                self.groups[key] += terms[indices].sum(0)
+        else:
+            for row, task, source, product, site in zip(terms, types, sources, products, sites):
+                if not row[0]:
+                    continue
+                name = TARGET_TYPES[task]
+                self.groups["task", name] += row
+                self.groups["source", source, name] += row
+                self.groups["product", product] += row
+                present.add(name)
+                present_products.add(product)
+                if self.site_metrics and site is not None and product not in GRID_PRODUCTS:
+                    self.sites[source, name, product, _site_key(site)] += row[:6]
         if len(present) > 1:
             present.add("mixed")
         self.batch_tasks.update(present)
@@ -205,7 +220,7 @@ class EpochMetrics:
         result = {"samples": 0, "flux_unit": FLUX_UNIT, "by_task": {}, "by_source": {}, "by_product": {},
                   "expert_count": num_experts, "expert_weights": {}, "expert_utilization": {},
                   "router_entropy": {}, "effective_experts": {}}
-        selection, data_loss = 0.0, 0.0
+        selection, data_loss, mass = 0.0, 0.0, 0.0
         for (kind, name, *task), terms in self.groups.items():
             samples = int(terms[0])
             values = self._scores(terms[:6], samples)
@@ -214,14 +229,19 @@ class EpochMetrics:
             if kind == "source":
                 result["by_source"].setdefault(name, {})[task[0]] = values
                 weight = self.criterion.source_weights.get(name, 1.0) * self.criterion.task_weights[task[0]]
-                selection += weight * values["normalized_mse"]
-                data_loss += weight * loss
+                if self.criterion.sample_equal:
+                    selection += float(terms[5])
+                    mass += float(terms[6])
+                    data_loss += float(terms[7])
+                else:
+                    selection += weight * values["normalized_mse"]
+                    data_loss += weight * loss
             else:
                 result[f"by_{kind}"][name] = values
                 if kind == "task":
                     result["samples"] += samples
-        result["data_loss"] = data_loss if result["samples"] else None
-        result["weighted_normalized_mse"] = selection if result["samples"] else None
+        result["data_loss"] = data_loss / (mass or 1) if result["samples"] else None
+        result["weighted_normalized_mse"] = selection / (result["samples"] if mass else 1) if result["samples"] else None
 
         if self.sites:
             pooled = defaultdict(lambda: torch.zeros(6, dtype=torch.float64))
@@ -258,7 +278,8 @@ class EpochMetrics:
                       optimizer_steps_by_product=dict(self.optimizer_batch_products),
                       loss_weights={"task": dict(self.criterion.task_weights),
                                     "source": dict(self.criterion.source_weights)},
-                      skipped_nonfinite_gradients=self.skipped_nonfinite_gradients, seconds=self.seconds)
+                      skipped_nonfinite_gradients=self.skipped_nonfinite_gradients, seconds=self.seconds,
+                      samples_per_second=result["samples"] / self.seconds if self.seconds else None)
         if self.objective_steps:
             result.update({name: value / self.objective_steps for name, value in self.objectives.items()})
         if self.replay_samples:
@@ -308,7 +329,7 @@ class AnchorReservoir:
             model.signatures.set_anchors(task, latents, {**self.metadata, "samples": samples})
 
 
-def _forward(model, encoder, batch, device, amp_dtype, *, response_supervision=False):
+def _forward(model, encoder, batch, device, amp_dtype, *, response_supervision=False, profile=None):
     if "latent" in batch:
         if response_supervision:
             raise ValueError("Physical response supervision requires online raw drivers")
@@ -325,8 +346,12 @@ def _forward(model, encoder, batch, device, amp_dtype, *, response_supervision=F
         # Match the FP32 representation used by the offline encoder.
         with attention, torch.autocast(device.type, enabled=False):
             latent = encoder(environment)
+    if profile:
+        profile.mark("encoder")
     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None and not response_supervision):
         output = model(latent)
+    if profile:
+        profile.mark("moe_forward")
     return {key: value.float() for key, value in output.items()}, batch
 
 
@@ -427,7 +452,7 @@ def run_epoch(
     model, encoder, criterion, loader, device, amp_dtype, *,
     optimizer=None, scaler=None, options=None, replay_loaders=None, replay_state=None,
     replay_seed=0, step_offset=0, teacher=None, anchors=None, candidate=None, max_steps=None,
-    require_samples=True, stats=None, on_step=None, on_warning=None, strict_batches=False,
+    require_samples=True, stats=None, on_step=None, on_warning=None, strict_batches=False, profile=None,
 ):
     options = options or {}
     training = optimizer is not None
@@ -438,7 +463,7 @@ def run_epoch(
         model.train(training)
     criterion.train(training and candidate is None)
     if stats is None:
-        stats = EpochMetrics(criterion, sites=not training)
+        stats = EpochMetrics(criterion, sites=not training and not criterion.sample_equal)
     distillation_weight = options.get("distillation_weight", 0.0) if training else 0.0
     physical_weight = options.get("physical_response_weight", 0.0) if training else 0.0
     interval = options.get("gradient_diagnostic_interval_steps", 0)
@@ -465,17 +490,25 @@ def run_epoch(
                 on_step(stats, False)
             before = perf_counter()
             continue
-        batch = to_device(raw_batch, device)
+        if profile:
+            profile.start(raw_batch, perf_counter() - before)
+        batch = to_device(raw_batch, device, non_blocking=getattr(encoder, "kind", None) == GLOBAL_FEATURE)
+        if profile:
+            profile.mark("transfer")
         if training:
             _set_training_temperature(model, options, step_offset + stats.optimizer_steps)
             optimizer.zero_grad(set_to_none=True)
         updated = False
         with torch.set_grad_enabled(training):
             output, batch = _forward(model, encoder, batch, device, amp_dtype,
-                                     response_supervision=bool(physical_weight))
+                                     response_supervision=bool(physical_weight), profile=profile)
             terms = criterion(output, batch)
             objective = terms["loss"]
             task_objectives = terms["task_objectives"]
+            if training and criterion.sample_equal:
+                fraction = len(batch["target"]) / options["batch_size"]
+                objective = objective * fraction
+                task_objectives = [value * fraction for value in task_objectives]
             auxiliary = {name: terms[name] for name in ("balance_loss", "sign_loss", "expert_loss")}
             replay_outputs = []
             for name, stream in streams.items():
@@ -500,6 +533,8 @@ def run_epoch(
                 objective = objective + physical_weight * auxiliary["physical_response_loss"]
             if not bool(torch.isfinite(objective)):
                 raise FloatingPointError(f"MoE loss is not finite at batch {stats.batches}")
+            if profile:
+                profile.mark("loss")
             if training:
                 measure = interval and (step_offset + stats.optimizer_steps + 1) % interval == 0
                 diagnostics = (_shared_task_diagnostics(model, task_objectives, scaler,
@@ -532,6 +567,8 @@ def run_epoch(
                 if updated and scaler.get_scale() < previous_scale:
                     updated = False
                     stats.skipped_nonfinite_gradients += 1
+                if profile:
+                    profile.mark("optimizer")
                 if updated:
                     stats.optimizer_steps += 1
                     selected = [candidate.index] if candidate is not None and candidate.index is not None else None
@@ -625,10 +662,28 @@ def _epoch_summary(log, record, epochs):
     task_summary = " ".join(
         f"{task} {show(train.get('by_task', {}).get(task, {}).get('normalized_loss'))}/"
         f"{show(validation.get('by_task', {}).get(task, {}).get('normalized_loss'))}" for task in TARGET_TYPES)
-    log.summary(f"Epoch {record['epoch']}/{epochs} | loss train {show(train.get('objective', train.get('data_loss')))} "
+    sampling = record.get("sampling")
+    coverage = (f" | {train['samples']:,} samples | {sampling['cumulative_unique_samples']:,} visited "
+                f"({sampling['pool_coverage']:.2%}) | {train['optimizer_steps']:,} steps" if sampling else "")
+    loss = train.get("data_loss") if sampling else train.get("objective", train.get("data_loss"))
+    log.summary(f"Epoch {record['epoch']}/{epochs} | loss train {show(loss)} "
                 f"val {show(validation.get('data_loss'))} | tasks train/val {task_summary} | "
                 f"LR {record['learning_rates'][0]:.3g} | train {train.get('seconds', 0):.1f}s "
-                f"val {validation.get('seconds', 0):.1f}s | best {'yes' if record['best_checkpoint'] else 'no'}")
+                f"val {validation.get('seconds', 0):.1f}s | best {'yes' if record['best_checkpoint'] else 'no'}"
+                f"{coverage}")
+    if sampling:
+        for role, metrics in (("Training", train), ("Validation", validation)):
+            log.summary(f"{role} | {metrics['samples']:,} samples | {show(metrics['samples_per_second'])} samples/s")
+            for group in ("by_product", "by_task"):
+                for name, row in metrics[group].items():
+                    log.summary(f"  {name} | n={row['samples']:,} | RMSE {show(row['rmse'])} "
+                                f"MAE {show(row['mae'])} R2 {show(row['r2'])}")
+            for task, weights in metrics["expert_weights"].items():
+                utilization = [round(value, 4) for value in metrics["expert_utilization"][task]]
+                log.summary(f"  {task} | router {[round(value, 4) for value in weights]} | "
+                            f"utilization {utilization} | entropy {show(metrics['router_entropy'][task])}")
+        log.summary(f"Experts {record['expert_count']} | best epoch {record['best_epoch']} | "
+                    f"early stopping {record['early_stopping']} | growth {record.get('growth_monitor', {})}")
 
 
 def _validation_probe(loader, batch_size, batches_per_product):
@@ -658,7 +713,7 @@ def _validation_score(metrics, options):
 
 def _fit(
     model, encoder, criterion, loaders, replay, config, options, stage, resume, teacher,
-    device, amp_dtype, output, history, provenance, log=None,
+    device, amp_dtype, output, history, provenance, log=None, *, stop_after_steps=None,
 ):
     output.mkdir(parents=True, exist_ok=True)
     log = log or TrainingLog(output)
@@ -666,6 +721,12 @@ def _fit(
     optimizer = _optimizer(model, criterion, options)
     scheduler = _scheduler(optimizer, options, epochs)
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
+    train, validation = loaders
+    simulation = isinstance(train.batch_sampler, SimulationEpochSampler)
+    growth = None
+    if simulation and options["growth"]["mode"] == "monitor":
+        growth = GrowthManager(max_experts=options["max_experts"],
+                               **{key: value for key, value in options["growth"].items() if key != "mode"})
     progress = {"epoch": 0, "optimizer_steps": 0, "best_score": None, "best_epoch_score": None, "stale_epochs": 0}
     if resume:
         progress.update(resume["progress"])
@@ -673,10 +734,11 @@ def _fit(
         if scheduler is not None:
             scheduler.load_state_dict(resume["scheduler"])
         scaler.load_state_dict(resume["scaler"])
+        if growth is not None:
+            growth.load_state_dict(resume["growth"])
         restore_rng(resume["rng"], device)
     progress.update(history=history, data_provenance=provenance)
 
-    train, validation = loaders
     probe = _validation_probe(validation, options["batch_size"], options.get("validation_probe_batches_per_product", 0))
     seed = options["training_seed"]
     patience = options.get("patience", 0)
@@ -687,7 +749,7 @@ def _fit(
     def persist(path):
         save_checkpoint(path, model, encoder, config, stage=stage, criterion=criterion, optimizer=optimizer,
                         scheduler=scheduler, scaler=scaler, progress=_checkpoint_progress(progress),
-                        teacher=_teacher_state(teacher))
+                        teacher=_teacher_state(teacher), growth=growth)
 
     def consider(metrics):
         score = _validation_score(metrics, options)
@@ -714,24 +776,40 @@ def _fit(
         if saved.get("split") != split:
             saved = {}
         offset = saved.get("batches", 0)
-        metrics = EpochMetrics(criterion, sites=not training)
+        metrics = EpochMetrics(criterion, sites=not training and not simulation)
         replay_state = saved.get("replay_state", {})
         if saved:
             metrics.load_state_dict(saved["metrics"])
             if anchors is not None:
                 anchors.selected = saved["anchor_samples"]
                 anchors.generator.set_state(saved["anchor_rng"])
-        total = getattr(loader.batch_sampler, "total_batches", len(loader))
+        sampler = loader.batch_sampler
+        if simulation:
+            sampler.set_epoch(epoch if training else 0, offset)
+            if training and saved and sampler.progress(offset) != progress.get("simulation_sampling"):
+                raise ValueError("Simulation checkpoint cursor or ordered epoch membership changed")
+            batches = iter(loader)
+            total = sampler.total_batches
+            planned = len(sampler.order)
+        else:
+            batches = _pass_batches(loader, seed + epoch, offset)
+            total = getattr(sampler, "total_batches", len(loader))
+            planned = len(loader.dataset)
+        base_steps = progress["optimizer_steps"] - metrics.optimizer_steps
 
         def on_step(stats, updated):
             log.progress(split, epoch + 1, epochs, stats.batches, total)
             if updated:
                 progress["optimizer_steps"] += 1
+            if simulation and training:
+                progress["simulation_sampling"] = sampler.progress(stats.batches)
             steps = progress["optimizer_steps"]
             validate = updated and validation_interval and steps % validation_interval == 0
             interval = checkpoint_interval and (
                 (updated and steps % checkpoint_interval == 0) or (not updated and stats.batches % checkpoint_interval == 0)
             )
+            if training and stop_after_steps is not None and steps >= stop_after_steps:
+                interval = True
             if interval or validate:
                 progress["data_scan"] = {"split": split, "batches": stats.batches, "metrics": stats.state_dict(),
                                          "replay_state": replay_state}
@@ -752,14 +830,15 @@ def _fit(
             if interval or validate:
                 persist(output / "last.pt")
 
-        batches = _pass_batches(loader, seed + epoch, offset)
         result = run_epoch(model, encoder, criterion, batches, device, amp_dtype, stats=metrics,
                            optimizer=optimizer if training else None, scaler=scaler, options=options,
                            replay_loaders=replay if training else None, replay_state=replay_state, replay_seed=seed + epoch,
-                           step_offset=progress["optimizer_steps"] - metrics.optimizer_steps, teacher=teacher, anchors=anchors,
+                           step_offset=base_steps, teacher=teacher, anchors=anchors,
+                           max_steps=stop_after_steps - base_steps if training and stop_after_steps is not None else None,
                            on_step=on_step, on_warning=log.failure, strict_batches=loader.dataset.streaming)
-        if loader.dataset.streaming and result["samples"] != len(loader.dataset):
-            raise RuntimeError(f"MoE {split} consumed {result['samples']} of {len(loader.dataset)} planned labels")
+        stopped = training and stop_after_steps is not None and progress["optimizer_steps"] >= stop_after_steps
+        if loader.dataset.streaming and result["samples"] != planned and not stopped:
+            raise RuntimeError(f"MoE {split} consumed {result['samples']} of {planned} planned labels")
         return result
 
     for epoch in range(progress["epoch"], epochs):
@@ -771,7 +850,10 @@ def _fit(
             count = min(options.get("anchor_count", 0), model.signatures.anchors.shape[1])
             anchors = (AnchorReservoir(count, seed, train.dataset.provenance, encoder.provenance)
                        if count > 0 and epoch == 0 and not bool(model.signatures.anchor_mask.any()) else None)
-            progress["completed_train_pass"] = scan(train, "train", epoch, anchors=anchors)
+            train_metrics = scan(train, "train", epoch, anchors=anchors)
+            if stop_after_steps is not None and progress["optimizer_steps"] >= stop_after_steps:
+                return progress.get("best_checkpoint"), progress
+            progress["completed_train_pass"] = train_metrics
             if anchors is not None:
                 anchors.apply(model)
                 model.refresh_fingerprints()
@@ -798,23 +880,61 @@ def _fit(
         elif scheduler is not None:
             scheduler.step()
         is_best = progress["best_score"] is None or score < progress["best_score"]
+        if is_best:
+            progress["best_epoch"] = epoch + 1
         record = {"event": "epoch", "stage": stage, "epoch": epoch + 1, "epochs": epochs,
                   "best_checkpoint": is_best, "optimizer_steps": progress["optimizer_steps"],
                   "temperature": float(model.router.temperature), "score": score,
                   "learning_rates": [group["lr"] for group in optimizer.param_groups],
                   "train": train_metrics, "validation": validation_metrics, "signatures": _diagnostics(model)}
+        if simulation:
+            record.update(sampling=progress["simulation_sampling"], expert_count=model.num_experts,
+                          best_epoch=progress["best_epoch"],
+                          early_stopping={"patience": patience, "stale_epochs": progress["stale_epochs"],
+                                          "stopped": bool(patience and progress["stale_epochs"] >= patience)})
+            if growth is not None:
+                record["growth_monitor"] = growth.monitor(progress["optimizer_steps"], score,
+                                                         validation_metrics["samples"], model.num_experts)
         if probe is not None:
             record["validation_probe"] = selection
         history.append(record)
         consider(selection)
         persist(output / "last.pt")
         _export_metrics(output, history)
+        if simulation:
+            from .analysis.history import plot_losses
+
+            plot_losses(history, output)
         log.record(record)
         _epoch_summary(log, record, epochs)
     return progress.get("best_checkpoint"), progress
 
 
-def _stage_loaders(data, partitions, options, encoder, gatherer):
+def _stage_loaders(data, partitions, options, encoder, gatherer, *, simulation=False):
+    online_global = getattr(encoder, "kind", None) == GLOBAL_FEATURE
+    if simulation or online_global:
+        collator = encoder.make_collator() if online_global else _collator(data, gatherer, encoder.provenance, encoder)
+        result = []
+        workers = options["num_workers"]
+        for index, partition in enumerate(partitions):
+            dataset = MoEDatasetAdapter(*partition)
+            size, seed = options["batch_size"], options["training_seed"] + index
+            common = {"collate_fn": collator, "num_workers": workers, "pin_memory": options.get("pin_memory", False),
+                      "persistent_workers": bool(workers), "generator": torch.Generator().manual_seed(seed)}
+            if workers:
+                common["prefetch_factor"] = options.get("prefetch_factor", 1)
+            if simulation:
+                sampler = SimulationEpochSampler(dataset, size, training=index == 0)
+                if index:
+                    sampler.set_epoch(0)
+                dataset.provenance["traversal"] = sampler.provenance
+                result.append(DataLoader(dataset, batch_sampler=sampler, **common))
+            elif dataset.streaming:
+                sampler = ShardBatchSampler(dataset.shard_lengths, size, shuffle=index == 0, seed=seed)
+                result.append(DataLoader(dataset, batch_sampler=sampler, **common))
+            else:
+                result.append(DataLoader(dataset, batch_size=size, shuffle=index == 0 and len(dataset) > 0, **common))
+        return tuple(result)
     return build_loaders(data, partitions, batch_size=options.get("batch_size", 16),
                          num_workers=options.get("num_workers", 0), training_seed=options["training_seed"],
                          gatherer=gatherer, encoder_metadata=encoder.provenance,
@@ -848,14 +968,16 @@ DATA_DEFAULTS = {
     "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_paths": None,
     "baseline_manifest_dir": None, "cache_dtype": "float32",
     "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": DEFAULT_SPLIT_DIR,
-    "simulation_mode": "full", "simulation_split_mode": "temporal", "simulation_spatial_block_degrees": 5,
-    "simulation_date_range": ["1979-01-01", "9999-01-01"], "simulation_tile_mib": 16,
-    "simulation_daily_start": "1979-01-01", "samples_per_simulation_source": {"train": 12000, "validation": 3000},
+    "simulation_manifest_dir": SIMULATION_DIRECTORY, "simulation_daily_start": "1979-01-01",
+    "simulation_spatial_block_degrees": 5,
     "observation_split_mode": "temporal", "observation_short_sites": "train_only",
     "observation_date_range": ["1980-01-01", "2026-01-01"], "observation_site_ids": None,
     "observation_cohort": None, "adapters": {},
 }
 CACHE_OPTIONS = {"embedding_mode", "cache_path", "cache_paths", "baseline_manifest_dir", "cache_dtype", "cache_export"}
+SIMULATION_OPTIONS = {"samples_per_epoch": SAMPLES_PER_EPOCH, "prefetch_factor": 1, "pin_memory": True}
+RETIRED_SIMULATION_DATA = {"simulation_mode", "simulation_split_mode", "simulation_date_range",
+                           "simulation_tile_mib", "samples_per_simulation_source"}
 
 
 def _check_keys(mapping, allowed, section):
@@ -864,7 +986,7 @@ def _check_keys(mapping, allowed, section):
 
 
 def _data_options(base, overrides):
-    _check_keys(overrides, DATA_DEFAULTS.keys(), "data")
+    _check_keys(overrides, DATA_DEFAULTS.keys() | {"simulation_require_nc_coverage"}, "data")
     adapters, updates = base["adapters"], overrides.get("adapters", {})
     _check_keys(updates, ADAPTERS.keys(), "data.adapters")
     return {**base, **overrides, "adapters": {
@@ -905,11 +1027,15 @@ def _settings(config, stage):
     common = training.get("common", {})
     _check_keys(common, TRAINING_DEFAULTS.keys(), "training.common")
     for name in STAGE_SOURCES:
-        extra = CONTINUAL_DEFAULTS.keys() if name == "continual" else set()
+        extra = CONTINUAL_DEFAULTS.keys() if name == "continual" else SIMULATION_OPTIONS.keys() if name == "pretrain" else set()
         _check_keys(training.get(name, {}), TRAINING_DEFAULTS.keys() | {"data", "sources"} | extra, f"training.{name}")
 
     overrides = training.get(stage, {})
-    data = _data_options(_data_options(DATA_DEFAULTS, config.get("data", {})), overrides.get("data", {}))
+    base_data, stage_data = config.get("data", {}), overrides.get("data", {})
+    if stage != "pretrain":
+        base_data, stage_data = ({key: value for key, value in table.items() if key not in RETIRED_SIMULATION_DATA}
+                                 for table in (base_data, stage_data))
+    data = _data_options(_data_options(DATA_DEFAULTS, base_data), stage_data)
     _check_cache_options(data)
     options = {**TRAINING_DEFAULTS, "sources": STAGE_SOURCES[stage], **common, **overrides}
     options.pop("data", None)
@@ -1002,6 +1128,20 @@ def _settings(config, stage):
             options["distillation_weight"] or any(pool["weight"] for pool in options["replay"].values())
         ):
             raise ValueError("Continual replay and distillation require candidate_training")
+    if stage == "pretrain":
+        options = {**SIMULATION_OPTIONS, **options, "sample_equal_loss": True}
+        if (set(options["products"]) != set(GRID_PRODUCTS) or data["baseline_manifest_dir"]
+                or data["embedding_mode"] != "online" or data["cache_path"] or data["cache_paths"]):
+            raise ValueError("Simulation pretraining requires the three products on the new manifest and online features")
+        if (options["samples_per_epoch"] != SAMPLES_PER_EPOCH or options["prefetch_factor"] < 1
+                or options["validation_interval_steps"] or options["validation_probe_batches_per_product"]):
+            raise ValueError("Simulation pretraining uses 2,000,000 samples per epoch and full epoch-end Validation")
+        if (options["growth"]["mode"] == "evaluate" or options["loss"] != "mse"
+                or any(weight != 1. for key in ("source_weights", "task_weights") for weight in options[key].values())
+                or options["calibration_sources"] or options["distillation_weight"]
+                or any(pool["weight"] for pool in options["replay"].values())
+                or any(options[f"{key}_weight"] for key in ("balance", "sign", "expert", "physical_response"))):
+            raise ValueError("Simulation pretraining requires sample-equal MSE and growth fixed or monitor-only")
     return encoder, model, data, options
 
 
@@ -1017,7 +1157,7 @@ def _without_cache_runtime(data):
 
 
 def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *, prepare_data=False, build_cache=False,
-                 from_scratch=False):
+                 from_scratch=False, simulation_panel=None, stop_after_steps=None):
     """Fit one stage, inspect its frozen partitions, or resume an offline embedding build."""
     if stage not in STAGE_SOURCES:
         raise ValueError(f"Unknown MoE training stage: {stage}")
@@ -1029,10 +1169,27 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if stage == "finetune" and fitting and not (checkpoint or resume or from_scratch):
         raise ValueError("Finetune requires --checkpoint or --resume. Use --from-scratch for an independent observation experiment")
     encoder_options, model_options, data, options = _settings(config, stage)
+    simulation = stage == "pretrain"
+    feature_options = config.get("feature")
+    global_features = bool(feature_options and feature_options.get("kind") == GLOBAL_FEATURE)
+    if (simulation_panel is not None and (not simulation or not fitting or output_dir is None)
+            or stop_after_steps is not None and (simulation_panel is None or stop_after_steps < 1)):
+        raise ValueError("Bounded Simulation diagnostics require explicit real member ranks and an isolated output directory")
+    if build_cache and (simulation or global_features):
+        raise ValueError("Global Physics and Simulation pretraining use online features")
+    if global_features and data["embedding_mode"] != "online":
+        raise ValueError("Global Physics features require online mode")
+    if simulation and prepare_data:
+        active = prepare_simulation(data, batch_size=options["batch_size"], publish_report=True)
+        return {"manifest": active[0], **simulation_audit(active[1], options["batch_size"])}
     stage_data = config.get("training", {}).get(stage, {}).get("data", {})
     explicit_window = "gather_mode" in (config.get("data", {}) | stage_data)
     source_checkpoint = resume or checkpoint
     payload = load_checkpoint(source_checkpoint) if source_checkpoint else None
+    if global_features and payload and not feature_options.get("rectangle_index"):
+        index = payload["encoder_provenance"].get("feature_config", {}).get("rectangle_index")
+        if index:
+            feature_options = {**feature_options, "rectangle_index": index}
     prior_stages = {"pretrain": (), "finetune": ("pretrain", "finetune", "continual"),
                     "continual": ("finetune", "continual")}[stage]
     if resume:
@@ -1060,13 +1217,25 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     )
     if prepare_data:
         return audit_summary(active, intersections, options["batch_size"])
+    panel = simulation_panel is not None
+    if simulation:
+        if global_features and not panel:
+            coverage_dir, _ = require_rectangular_coverage(active[0], feature_options["environment_nc"])
+            index = coverage_dir / "rectangle-index.npz"
+            if index.is_file() and not feature_options.get("rectangle_index"):
+                feature_options = {**feature_options, "rectangle_index": str(index)}
+        verify_simulation_members(active)
+        if panel:
+            options["epochs"] = 1
+        else:
+            options["epochs"] = math.ceil(active[1]["ratios"]["train"]["total"] / SAMPLES_PER_EPOCH)
 
     device, amp_dtype = _device_and_amp(options)
     if options["cpu_threads"] is not None:
         torch.set_num_threads(options["cpu_threads"])
     seed_everything(options["training_seed"])
     expected_provenance = payload["encoder_provenance"] if payload else None
-    encoder = (load_feature_provider(config["feature"], encoder_options, expected_provenance)
+    encoder = (load_feature_provider(feature_options, encoder_options, expected_provenance)
                if "feature" in config else load_environmental_encoder(encoder_options, expected_provenance)).to(device)
     if (encoder.recurrent or getattr(encoder, "kind", None) == "raw") and not explicit_window and not payload:
         data["gather_mode"] = "history_and_query_window"
@@ -1118,7 +1287,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     for settings in data_by_pool.values():
         _check_cache_options(settings)
     all_data = [data, *data_by_pool.values()]
-    gatherer = encoder.make_gatherer() if any(item["embedding_mode"] == "online" for item in all_data) else None
+    gatherer = (encoder.make_gatherer()
+                if not global_features and any(item["embedding_mode"] == "online" for item in all_data) else None)
     output = Path(output_dir or (Path(resume).parent if resume else
                                 config.get("training", {}).get(stage, {}).get("output_dir",
                                     Path(options["output_dir"]) / ("finetune_from_scratch" if from_scratch else stage))))
@@ -1153,10 +1323,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                                  "training_manifest": normalization_source, "products": options["products"]}),
         "best_validation": {"metric": "weighted_normalized_mse", "weighting": options["validation_weighting"],
                             "batches_per_product": options["validation_probe_batches_per_product"]},
+        **({"simulation_scope": "mapped_diagnostic_panel" if panel else "full_pool"} if simulation else {}),
     })
     runtime_keys = {"output_dir", "log_interval_steps", "checkpoint_interval_steps"}
     resume_training = {key: value for key, value in effective["training"].items() if key not in runtime_keys}
     saved_training = {key: value for key, value in past_settings["training"].items() if key not in runtime_keys} if resume else {}
+    if resume and not simulation:
+        past_data_config = {key: value for key, value in past_settings["data"].items() if key not in RETIRED_SIMULATION_DATA}
+        past_data_config.setdefault("simulation_manifest_dir", effective["data"]["simulation_manifest_dir"])
+        past_settings = {**past_settings, "data": past_data_config}
     if resume and (effective | {"training": resume_training}) != (past_settings | {"training": saved_training}):
         changed = [key for key in effective if key != "training" and effective[key] != past_settings.get(key)]
         changed.extend(f"training.{key}" for key, value in effective["training"].items()
@@ -1166,14 +1341,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     criterion = _make_criterion(options, model, device, payload["criterion"] if payload else None)
     opened = []
 
-    def make_loaders(settings, partitions):
-        pair = _stage_loaders(settings, partitions, options, encoder, gatherer)
+    def make_loaders(settings, partitions, *, coverage_epoch=False):
+        pair = _stage_loaders(settings, partitions, options, encoder, gatherer, simulation=coverage_epoch)
         opened.extend(pair)
         return pair
 
     log = TrainingLog(output)
     try:
-        loaders = make_loaders(data, loader_partitions([active], options["products"]))
+        loaders = make_loaders(data, loader_partitions([active], options["products"], simulation_panel=simulation_panel),
+                               coverage_epoch=simulation)
         replay = {}
         provenance = {"active_manifest": active[0], "historical_manifests": [ref for ref, _ in split_history],
                       "intersections": intersections, "train": loaders[0].dataset.provenance,
@@ -1198,8 +1374,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             raise ValueError("Training data provenance changed since the checkpoint was saved")
         baseline_manifest = active[1].get("version") == "baseline-temporal-v1"
         data_mode = ("baseline_temporal_v1" if baseline_manifest else
-                     data["simulation_mode"] if stage == "pretrain" else "observation")
-        expected_streaming = stage == "pretrain" and (baseline_manifest or data_mode == "full")
+                     SIMULATION_VERSION if simulation else "observation")
+        expected_streaming = simulation
         with directory_lock(output, ".training.lock"):
             check_run_directory(output, resume)
             for role, loader in zip(("train", "validation"), loaders):
@@ -1224,14 +1400,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                         f"train {len(loaders[0].dataset):,} val {len(loaders[1].dataset):,}")
             log.summary(f"Encoder weights {encoder.provenance['weights_sha256']} | "
                         f"normalization Training manifest {normalization_source['sha256']}")
-            if options["growth"]["mode"] != "fixed":
+            if options["growth"]["mode"] != "fixed" and not simulation:
                 from .growth_run import fit_with_growth
 
                 return fit_with_growth(model, encoder, criterion, loaders, replay, held_out, effective, options,
                                        stage, payload if resume else None, teacher, device, amp_dtype,
                                        output, history, provenance, log, historical_panels=historical_panels)
             best, _ = _fit(model, encoder, criterion, loaders, replay, effective, options, stage,
-                           payload if resume else None, teacher, device, amp_dtype, output, history, provenance, log)
+                           payload if resume else None, teacher, device, amp_dtype, output, history, provenance, log,
+                           stop_after_steps=stop_after_steps)
             return {"checkpoint": str(output / "last.pt"), "best_checkpoint": best, "history": history}
     except Exception as error:
         log.failure(f"MoE failed in {output}: {error}")
@@ -1240,9 +1417,12 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         log.clear()
         for loader in opened:
             loader.dataset.close()
-            cache = loader.collate_fn.cache
+        for collator in {id(loader.collate_fn): loader.collate_fn for loader in opened}.values():
+            cache = getattr(collator, "cache", None)
             if cache is not None:
                 cache.close()
+            if global_features:
+                collator.close()
         if gatherer is not None:
             for source in gatherer.sources.values():
                 source.close()
