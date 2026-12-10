@@ -1,6 +1,12 @@
 # 项目状态
 
-当前工作重点为 Task 4 Global Physics AE 与 MoE Simulation Pretraining。统一特征为 Raw103D 加冻结 Temporal Physics AE32D，观测数据继续作为最终下游评估。
+当前 Task 4 的固定 K=4 Simulation 预训练已完成，下一阶段是 FLUXNET + Chamber 微调。统一特征为 Raw103D 加冻结 Temporal Physics AE32D，观测 Testing 用于最终下游评估。
+
+## Task 4 Observation 微调与 Expert Growth（2026-12-09）
+
+- 固定 K=4 Simulation 完成 47 轮，完整 Validation 选中第 46 轮。默认观测微调继承该权重、135D Provider 和 Simulation 标签尺度，沿用 28,267 条 Training、9,229 条 Validation 的 Temporal Manifest。配置最多 100 轮、patience 5、min_delta 0.0001，启用四候选 Growth，并用固定历史 Simulation Validation 探针保护继承能力。 [微调配置与命令](moe/README.md#fluxnet--chamber-正式微调)
+- Growing Simulation 在主训练轮末评估固定 Training 和 Validation 探针，各 12,288 条。四候选在一次比较内共用在线编码的探针，增加 48 次独立更新。接纳保留主训练游标、scheduler 学习率和早停状态，并保存待评估与接纳后的 checkpoint。固定 K 和 monitor-only 可通过原配置选择。 [独立配置与命令](moe/README.md#growing-simulation-正式配置)
+- RTX 5000 Ada 观测面板验证了继承、四候选拒绝、完整面板选型、早停与续训。三产品 Simulation 短跑在诊断参数下真实接纳了第 5 个专家，接纳前后续训逐位复现，拒绝与 Fixed-K 对照一致。正式探针复测用时 35.7 秒，含四候选评估共 70.8 秒。全仓 CUDA 回归 176 项通过。正式训练和 Testing 由用户启动。 [观测验收](moe/runs/growth-gpu-2026-12-09/observation-panel/verification.json) · [Simulation 验收](moe/runs/growth-gpu-2026-12-09/simulation/verification.json) · [正式探针实测](moe/runs/growth-gpu-2026-12-09/simulation/production-probe-cost.json)
 
 ## Task 2 Temporal Physics Contrastive Learning（2026-12-09）
 

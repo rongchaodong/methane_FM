@@ -98,6 +98,23 @@ def test_continued_fixed_candidate_copies_optimizer_moments_independently():
                            live_optimizer.state[source]["exp_avg"])
 
 
+def test_formal_simulation_growth_changes_only_candidate_and_output_options():
+    from encoding.training import load_config
+
+    base = load_config("moe/configs/moe.yaml")
+    candidate = load_config("moe/configs/moe_simulation_growth.yaml")
+    fixed, growing = _settings(base, "pretrain"), _settings(candidate, "pretrain")
+    assert fixed[:3] == growing[:3]
+    changes = {key for key, value in fixed[3].items() if value != growing[3][key]}
+    assert changes == {"output_dir", "growth", "max_experts", "candidate_steps",
+                       "training_probe_batches_per_product", "growth_validation_probe_batches_per_product"}
+    assert growing[3]["growth"]["mode"] == "evaluate"
+    assert fixed[3]["samples_per_epoch"] == growing[3]["samples_per_epoch"] == 2_000_000
+    candidate["training"]["pretrain"]["growth"]["min_effect_size"] = None
+    with pytest.raises(ValueError, match="min_effect_size"):
+        _settings(candidate, "pretrain")
+
+
 def test_monitor_only_cached_growth_resume_matches_continuous(tmp_path):
     config = {"training": {"common": {
         "device": "cpu", "batch_size": 4, "epochs": 2, "training_seed": 23,
@@ -141,6 +158,54 @@ def test_monitor_only_cached_growth_resume_matches_continuous(tmp_path):
     assert full_state["growth"] == resumed_state["growth"]
     assert full_state["expert_count"] == resumed_state["expert_count"] == 1
     assert all(event["status"] == "monitor_only" for event in resumed_state["growth"]["history"])
+
+
+def test_observation_early_stopping_uses_full_validation_and_resumes(tmp_path, monkeypatch):
+    from moe import training
+
+    config = {"training": {"common": {
+        "device": "cpu", "batch_size": 4, "epochs": 8, "patience": 2, "min_delta": 0.1,
+        "validation_probe_batches_per_product": 1,
+        "growth": {"mode": "monitor", "warmup_steps": 100},
+    }}}
+    _, _, _, options = _settings(config, "finetune")
+    train = DataLoader(CachedSamples(8), batch_size=4, collate_fn=collate_samples,
+                       generator=torch.Generator())
+    validation = DataLoader(CachedSamples(8, month=2), batch_size=4, collate_fn=collate_samples,
+                            generator=torch.Generator())
+    initial = ContinualMethaneMoE(latent_dim=1, initial_num_experts=1,
+                                 expert_hidden_dims=(), shared_hidden_dims=())
+    scores = iter([1.0, 0.97, 0.94])
+    run_epoch = training.run_epoch
+
+    def controlled_score(model, provider, criterion, batches, *args, **kwargs):
+        metrics = run_epoch(model, provider, criterion, batches, *args, **kwargs)
+        if kwargs.get("optimizer") is None:
+            assert batches is validation and metrics["samples"] == 8
+            metrics["weighted_normalized_mse"] = next(scores)
+        return metrics
+
+    monkeypatch.setattr(training, "run_epoch", controlled_score)
+
+    def fit(saved=None, stop=None):
+        model = deepcopy(initial) if saved is None else restore_model(saved)
+        return fit_with_growth(
+            model, CachedProvider(), MoELoss(label_normalization=model.label_normalization),
+            (train, validation), {}, None, config, options, "finetune", saved, None,
+            torch.device("cpu"), None, tmp_path, [] if saved is None else list(saved["progress"]["history"]),
+            {}, stop_after_steps=stop,
+        )
+
+    partial = load_checkpoint(fit(stop=4)["checkpoint"])
+    assert partial["progress"]["epoch"] == partial["progress"]["best_epoch"] == 1
+    last = load_checkpoint(fit(partial)["checkpoint"])
+    best = load_checkpoint(tmp_path / "best.pt")
+    assert last["progress"]["epoch"] == best["progress"]["best_epoch"] == 3
+    assert last["progress"]["stale_epochs"] == 2
+    assert last["progress"]["history"][-1]["early_stopping"]["stopped"]
+    assert last["progress"]["best_epoch_score"] == 1.0
+    assert last["progress"]["best_score"] == 0.94
+    assert load_checkpoint(fit(last)["checkpoint"])["progress"]["optimizer_steps"] == 6
 
 
 def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
@@ -196,14 +261,16 @@ def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
 def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypatch):
     config = {"training": {"common": {
         "device": "cpu", "batch_size": 4, "epochs": 1, "training_seed": 41,
-        "optimizer": "adamw", "scheduler": "none", "learning_rate": 0.01,
+        "optimizer": "adamw", "scheduler": "plateau", "learning_rate": 0.01,
         "max_experts": 2, "candidate_steps": 2,
         "training_probe_batches_per_product": 1,
         "historical_probe_batches_per_product": 1,
         "growth": {"mode": "evaluate", "warmup_steps": 0, "monitoring_interval_steps": 1,
                    "plateau_window": 1, "min_relative_improvement": 1.0,
                    "min_samples": 4, "min_validation_samples": 4, "min_replay_samples": 4,
-                   "min_time_periods": 1, "min_contexts": 2},
+                   "min_time_periods": 1, "min_contexts": 2, "min_effect_size": 0.0,
+                   "complexity_penalty": 0.0, "max_historical_degradation": 0.0,
+                   "min_improved_fraction": 0.2},
     }}}
     _, _, _, options = _settings(config, "finetune")
     torch.manual_seed(29)
@@ -244,7 +311,7 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
 
     monkeypatch.setattr(GrowthManager, "decide_comparison", accept_for_recovery_test)
 
-    def fit(epochs, checkpoint=None):
+    def fit(epochs, checkpoint=None, directory="accepted"):
         current_options = {**options, "epochs": epochs}
         model = deepcopy(initial) if checkpoint is None else restore_model(checkpoint)
         provider = CachedProvider()
@@ -253,7 +320,7 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
         return fit_with_growth(
             model, provider, MoELoss(label_normalization=model.label_normalization),
             (train, validation), {}, historical, config, current_options, "finetune", checkpoint,
-            None, torch.device("cpu"), None, tmp_path / "accepted",
+            None, torch.device("cpu"), None, tmp_path / directory,
             [] if checkpoint is None else list(checkpoint["progress"]["history"]),
             {"train": train.dataset.provenance, "validation": validation.dataset.provenance},
         )
@@ -268,10 +335,29 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
     assert event["decision"]["status"] == "accepted"
     assert event["before_checkpoint"].endswith(f"before-{captured['candidate_id']}.pt")
     assert birth["expert_count"] == 2
+    assert before["progress"]["pending_growth"]["candidate_id"] == captured["candidate_id"]
+    assert "pending_growth" not in birth["progress"]
+    assert birth["progress"]["growth_cost"] == {"optimizer_steps": 8, "training_samples": 32}
     birth_model = restore_model(birth)
     birth_optimizer = _optimizer(birth_model, MoELoss(label_normalization=birth_model.label_normalization), options)
     birth_optimizer.load_state_dict(birth["optimizer"])
     assert all(parameter in birth_optimizer.state for parameter in birth_model.experts[1].parameters())
+    first_final = load_checkpoint(first["checkpoint"])
+    for snapshot, directory in ((before, "resume-before"), (birth, "resume-birth")):
+        continued = load_checkpoint(fit(1, snapshot, directory)["checkpoint"])
+        assert_model_equal(first_final["model"], continued["model"])
+        torch.testing.assert_close(first_final["optimizer"], continued["optimizer"], rtol=0, atol=0)
+        assert continued["progress"]["growth_cost"] == first_final["progress"]["growth_cost"]
+    reduced = deepcopy(before)
+    reduced["optimizer"]["param_groups"][0]["lr"] = 0.005
+    reduced["scheduler"]["_last_lr"] = [0.005]
+    reduced["progress"].update(stale_epochs=2, best_epoch_score=0.03)
+    fit(1, reduced, "reduced-lr")
+    after_split = load_checkpoint(tmp_path / "reduced-lr" / f"birth-{captured['candidate_id']}.pt")
+    assert after_split["optimizer"]["param_groups"][0]["lr"] == 0.005
+    assert after_split["scheduler"]["_last_lr"] == [0.005]
+    assert after_split["progress"]["stale_epochs"] == 2
+    assert after_split["progress"]["best_epoch_score"] == 0.03
     resumed = fit(2, load_checkpoint(first["checkpoint"]))
     final = load_checkpoint(resumed["checkpoint"])
     assert final["expert_count"] == 2

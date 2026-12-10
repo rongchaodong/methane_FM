@@ -273,7 +273,10 @@ class GrowthManager:
         else:
             selected = max(supported, key=lambda row: row["mean_squared_residual"])
             proposal_id = self.next_proposal
-            self.next_proposal += 1
+            existing_ids = {record["expert_id"] for record in model.expert_records}
+            while f"expert_g{proposal_id:06d}" in existing_ids:
+                proposal_id += 1
+            self.next_proposal = proposal_id + 1
             event.update(selected, ready=True, triggered=True, status="proposed",
                          proposal_id=proposal_id, candidate_id=f"expert_g{proposal_id:06d}")
         if not event["ready"]:

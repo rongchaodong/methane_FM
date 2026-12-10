@@ -28,8 +28,13 @@ def evaluate_checkpoint(config, checkpoint, *, products=None, device="auto", bat
         raise ValueError("Testing products must match the selected checkpoint Training products")
     options = {**settings["training"], "device": device}
     target_device, amp_dtype = _device_and_amp(options)
-    provider = load_feature_provider(config.get("feature"), config.get("encoder", {}),
-                                     payload["encoder_provenance"]).to(target_device)
+    saved = payload["encoder_provenance"]
+    feature = config.get("feature")
+    if feature and feature.get("kind") == GLOBAL_FEATURE and not feature.get("rectangle_index"):
+        index = saved.get("feature_config", {}).get("rectangle_index")
+        if index:
+            feature = {**feature, "rectangle_index": index}
+    provider = load_feature_provider(feature, config.get("encoder", {}), saved).to(target_device)
     restore_encoder(provider, payload)
     model = restore_model(payload).to(target_device).eval()
     criterion = _make_criterion(options, model, target_device, payload["criterion"]).eval()
@@ -39,7 +44,7 @@ def evaluate_checkpoint(config, checkpoint, *, products=None, device="auto", bat
 
         manifest = load_manifest(Path(ref["path"]).parent)
     else:
-        manifest = _read_snapshot(Path(ref["path"]), ref)
+        ref, manifest = _read_snapshot(Path(ref["path"]), ref)
     segments, provenance = loader_partitions([(ref, manifest)], products, roles=("testing",))[0]
     if provenance["manifests"] != [ref] or not segments:
         raise ValueError("Testing partition differs from the selected Training manifest")

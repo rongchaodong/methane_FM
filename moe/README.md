@@ -46,13 +46,13 @@ d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^
 
 ## 训练阶段
 
-1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。TEM 和 MeMo 用原生矩形支持预测通量率。训练按全池不放回的固定 epoch 计划，默认 monitor-only。
+1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。TEM 和 MeMo 用原生矩形支持预测通量率。训练按全池不放回的固定 epoch 计划。默认配置用于 monitor-only 对照，独立 Growing 配置启用四候选评估。
 2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。仅观测的独立实验须用 `--from-scratch`，按观测 Training 拟合尺度并标记 `observation_from_scratch`。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
-3. **Continual Growth** 在 Simulation 用完整 Validation 的 MSE 监测。观测阶段经过 optimizer warm-up 后用固定 Training Probe 的 MSE 监测，多个窗口的相对改善不足只触发评估。候选难例需有足够样本、多个时间段与环境上下文，检查残差符号和环境离散度，再按最近的输入 Signature 选 Parent。环境距离与 Response Fingerprint 是辅助证据。无标签时不判断新的甲烷响应机制。
+3. **Expert Growth** 在观测阶段经过 optimizer warm-up 后，用固定 Training Probe 的 MSE 监测。多个窗口的相对改善不足时启动评估。候选难例需有足够样本、多个时间段与环境上下文。残差符号和环境离散度提供筛选证据，最近的输入 Signature 确定 Parent。
 
 `growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
 
-接纳需要目标任务相对所有 Fixed-K 对照达到预设最小效应量、配对样本支持、复杂度惩罚后仍占优，且已有任务、各产品及每个可用历史 manifest 的 Validation 退化不超阈值；非有限更新或新专家无使用率则拒绝。历史阶段各自使用固定 Validation 面板，分别保存任务、产品和来源指标，避免多个 cohort 聚合后掩盖退化。候选训练只用 Training，Testing 只在选型后通过独立评估入口读取。拒绝保留 Live 模型、optimizer、Signature 和 RNG；接纳迁移旧参数与新分支 optimizer state，并保存持久 Expert ID、父子关系、证据、Cooldown 和监测状态。`max_experts`、`max_growth_evaluations` 和 `candidate_max_batches` 限制成本。Replay 与 Distillation 默认关闭，仍执行独立的历史 Validation 检查。当前相对改善、最小效应量、复杂度和遗忘阈值均未正式定标；默认 `monitor` 不能解释为经验证的自主增长能力。
+接纳需要目标任务相对所有 Fixed-K 对照达到预设最小效应量、配对样本支持、复杂度惩罚后仍占优，且已有任务、各产品及每个可用历史 manifest 的 Validation 退化不超阈值。非有限梯度或新专家无使用率则拒绝。历史阶段各自使用固定 Validation 面板，分别保存任务、产品和来源指标。候选训练只用 Training，Testing 只在选型后通过独立评估入口读取。拒绝保留 Live 模型、optimizer、Signature 和 RNG。接纳迁移旧参数与新分支 optimizer state，并保存持久 Expert ID、父子关系、证据、Cooldown 和监测状态。`max_experts`、`max_growth_evaluations` 和 `candidate_max_batches` 限制成本。观测和 Growing Simulation 的初始阈值列于下文，可用正式训练的候选记录评估其有效性。
 
 ## 本地数据与监督单位
 
@@ -159,6 +159,78 @@ nohup ./run_simulation.sh resume >> log/moe-simulation.log 2>&1 &
 ```
 
 `prepare` 打印原文件、输入统计、逐年计数和训练计划，同时更新 `statistics.json` 和 `statistics.csv`。预训练每 100 次成功的 optimizer 更新保存 `last.pt`，完整验证后保存指标及最佳权重。可在 `train` 或 `resume` 后传入相同的自定义运行目录。使用 `SIMULATION_CONFIG` 可指定配置，`coverage` 核对正式清单的覆盖报告。观测可独立运行 `python -m moe.train --config moe/configs/moe.yaml --stage finetune --prepare-data`。
+
+### FLUXNET + Chamber 正式微调
+
+使用固定 Temporal Manifest 和 Simulation 最佳 checkpoint 的完整权重、135D Provider 与标签归一化。最多 100 轮，每轮扫描完整 Validation。最低 Validation MSE 选出 `best.pt`，相对上一次显著改善的绝对降幅需大于 `min_delta=0.0001` 才清零早停计数。连续 5 轮未达到该幅度时结束。Growth 接纳沿用同一早停计数和当前 optimizer 学习率。完整 Validation 同时用于 ReduceLROnPlateau。
+
+| Growth 参数 | 观测值 | 用途 |
+| --- | ---: | --- |
+| warm-up / 检查间隔 / plateau | 60 步 / 30 步 / 3 次 | 训练探针损失相对改善连续低于 1% 时评估 |
+| cooldown / 专家上限 / 比较上限 | 100 步 / 8 / 4 | 控制候选频率和总预算 |
+| 难例比例 / 每任务最小支持 | 25% / 128 | 用任务残差最大的成员提出候选 |
+| 时间窗口 / 地点 / 环境离散比 / 残差同号率 | ≥3 / ≥3 / ≤1.25 / ≥60% | 要求难例跨时间和地点，且存在一致的误差方向 |
+| Validation 与历史组最小支持 | 128 | 核对目标任务和受保护组的样本支持 |
+| 最小 MSE 改善 / 每个新增参数惩罚 | 0.0001 / 1e-8 | Growing-K 的总体和目标任务 MSE 须优于最强的 Fixed-K 对照，且总体收益覆盖复杂度惩罚 |
+| 历史及非目标组 MSE 增量上限 | 0.025 | 保护继承的 Simulation Validation 探针及当前 Validation 的分组表现 |
+| 配对改善比例 / 新专家平均 Router 权重 | >20% / ≥0.005 | 要求总体和目标任务有足够样本改善，新专家在目标任务上确实获得路由 |
+| 每候选更新 / 学习率 | 16 / 1e-4 | 四个对照使用相同的固定 Training 成员与更新预算 |
+
+Growth 使用独立的固定 Validation Probe 比较候选。继承 Simulation checkpoint 时，历史探针覆盖三个模拟产品。每次比较的四候选共享本次在线编码的探针特征。`before-*.pt` 记录待评估的提议，`birth-*.pt` 记录已接纳的新拓扑。正式续训读取同一目录的 `last.pt`。
+
+正式清单有 28,267 条 Training、9,229 条 Validation。真实 RTX 5000 Ada 短跑从同一清单抽取 48 条 Training、24 条 Validation，完成两轮完整面板验证和四候选评估。从第 1 步恢复后，第 3 步的模型、optimizer、scheduler 与 RNG 逐位复现。短跑采用较大的 min_delta 和 patience 1 验证早停，Validation 选出的 best 为第 2 轮。 [GPU 验收](runs/growth-gpu-2026-12-09/observation-panel/verification.json)
+
+```bash
+conda activate fm
+mkdir -p log
+nohup python -u -m moe.train --config moe/configs/moe.yaml --stage finetune \
+  --checkpoint moe/runs/simulation-global-physics-nc-covered-v1/best.pt \
+  > log/moe-observation-finetune.log 2>&1 &
+```
+
+中断后恢复。
+
+```bash
+nohup python -u -m moe.train --config moe/configs/moe.yaml --stage finetune \
+  --resume moe/runs/observation-global-physics-growth-v1/last.pt \
+  >> log/moe-observation-finetune.log 2>&1 &
+```
+
+训练结束后，以 Validation 选出的 checkpoint 评估 Testing。
+
+```bash
+python -m moe.evaluate --config moe/configs/moe.yaml --device cuda --batch-size 512 \
+  --checkpoint moe/runs/observation-global-physics-growth-v1/best.pt \
+  > moe/runs/observation-global-physics-growth-v1/testing.json
+```
+
+### Growing Simulation 正式配置
+
+独立的 `moe_simulation_growth.yaml` 使用现有 93,923,628 条 Training、192,329 条固定 Validation、135D 在线特征和标签尺度。主训练保持每轮 200 万条、batch 2048、seed 42 的无放回计划。Growth 检查发生在每轮 Training 完成后。接纳后的模型参加当轮的完整 Validation，由该结果驱动早停、scheduler 和 best checkpoint。
+
+Growth 从每个冻结分区的全局 rank 独立均匀抽取 12,288 条，沿用同一成员和有界 locality 排序。Training 与 Validation 探针内均含三个产品。候选仅在 Training 探针训练，比较时保护完整任务和各产品的 Validation 探针指标。一次检查内在线编码的探针向量在内存中供四个候选共享。候选的读取、训练样本和更新单独记录。主训练 sampler 的轮序、成员哈希、已访问数量和批游标在增长前后都来自原主训练。
+
+Simulation 的 warm-up 为 977 步，监测至少相隔 900 步，连续 3 次相对改善低于 0.5% 才评估。冷却为 1,954 步。专家上限为 8，最多进行 4 次比较，每个候选训练 12 步，学习率为 `1e-4`。Simulation 的残差同号率下限为 51%，分组 MSE 退化上限为 0.015。其余初始支持、结构、收益和使用率阈值与观测表相同。一次完整比较消耗 98,304 次候选训练样本访问和 48 个候选更新。探针规模、样本数、耗时和决策写入增长事件。
+
+正式探针覆盖三个产品各自分区的全部年份。RTX 5000 Ada 复测单次训练探针耗时 35.7 秒，包含四候选完整比较为 70.8 秒，CUDA 峰值分配约 2.26 GiB。第 46 轮模型的排放难例同号率为 51.5%，满足 Simulation 的提议门槛，随后在 Validation 收益检查中拒绝。按每轮一次探针和最多四次比较外推，全程约增加 30 分钟，读取耗时随 NFS 状态变化。 [正式探针开销](runs/growth-gpu-2026-12-09/simulation/production-probe-cost.json)
+
+另用三产品真实面板做了三轮短跑。诊断阈值下第 4 个主训练 step 接纳第 5 个专家。接纳前和出生 checkpoint 均可恢复相同模型、optimizer、scheduler、RNG 与采样游标。拒绝路径与 Fixed-K 对照逐位相同。全仓 CUDA 回归 176 项通过。 [三产品 GPU 验收](runs/growth-gpu-2026-12-09/simulation/verification.json)
+
+```bash
+conda activate fm
+mkdir -p log
+SIMULATION_CONFIG=moe/configs/moe_simulation_growth.yaml \
+  nohup ./run_simulation.sh train moe/runs/simulation-global-physics-growing-v1 \
+  > log/moe-simulation-growing.log 2>&1 &
+```
+
+中断后恢复。
+
+```bash
+SIMULATION_CONFIG=moe/configs/moe_simulation_growth.yaml \
+  nohup ./run_simulation.sh resume moe/runs/simulation-global-physics-growing-v1 \
+  >> log/moe-simulation-growing.log 2>&1 &
+```
 
 ### 预聚合之前的 RTX 5000 Ada 验收
 

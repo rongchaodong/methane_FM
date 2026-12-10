@@ -11,8 +11,10 @@ import torch
 from encoding.training import TrainingLog, restore_rng, seed_everything, to_device
 
 from .checkpoint import save_checkpoint
+from .global_features import GLOBAL_FEATURE
 from .growth import CANDIDATE_MODES, CandidateTrainer, GrowthManager, isolated_candidate_rng
 from .model import TARGET_TYPES, supervision
+from .simulation import SimulationMembers
 
 
 def _training_probe(model, provider, criterion, loader, device, amp_dtype):
@@ -32,7 +34,8 @@ def _training_probe(model, provider, criterion, loader, device, amp_dtype):
             stats.batches += 1
             stats.update(output, batch, objective, {}, False)
             outputs.append({key: value.detach() for key, value in output.items()})
-            batches.append(batch)
+            batches.append({key: batch[key] for key in
+                            ("target", "target_type", "sample_weight", "quality_mask", "query", "source", "product", "site_id")})
     if not outputs:
         return stats.result(model.num_experts), None, None
     merged_output = {key: torch.cat([row[key] for row in outputs]) for key in outputs[0]}
@@ -91,12 +94,12 @@ def _paired_improvement(growing, fixed, provider, criterion, loader, device, amp
             "median_gain": ordered[len(ordered) // 2] if ordered else None, "by_task": by_task}
 
 
-def _migrate_optimizer(model, candidate, live_optimizer, candidate_optimizer, criterion, options):
+def _migrate_optimizer(model, selected, live_optimizer, candidate_optimizer, criterion, options):
     from .training import _optimizer
 
-    next_optimizer = _optimizer(candidate.model, criterion, options)
+    next_optimizer = _optimizer(selected, criterion, options)
     old_parameters = dict(model.named_parameters())
-    for name, parameter in candidate.model.named_parameters():
+    for name, parameter in selected.named_parameters():
         if parameter in candidate_optimizer.state:
             next_optimizer.state[parameter] = deepcopy(candidate_optimizer.state[parameter])
         elif name in old_parameters and old_parameters[name] in live_optimizer.state:
@@ -116,26 +119,240 @@ def _copy_live_optimizer_state(model, live_optimizer, candidate, candidate_optim
             candidate_optimizer.state[parameter] = deepcopy(live_optimizer.state[source])
 
 
+@torch.no_grad()
+def _probe_features(loader, provider, device):
+    """Encode a fixed probe once for the candidates in this growth check."""
+    batches = []
+    provider.eval()
+    for raw in loader:
+        if raw is None or "latent" in raw:
+            batches.append(raw)
+        else:
+            environment = to_device(raw["environment"], device, non_blocking=True)
+            with torch.autocast(device.type, enabled=False):
+                latent = provider(environment)
+            batches.append({key: value for key, value in raw.items() if key != "environment"}
+                           | {"latent": latent.cpu()})
+    return batches
+
+
+def _probe_identity(loader):
+    batches = loader.batch_sampler
+    return {"samples": sum(map(len, batches)),
+            "members_sha256": sha256(json.dumps(batches, separators=(",", ":")).encode()).hexdigest()}
+
+
+class GrowthEvaluation:
+    """Compare the same four candidates at a durable boundary in either fit loop."""
+
+    def __init__(self, growth, provider, criterion, loaders, options, device, amp_dtype, *,
+                 historical=None, historical_panels=None):
+        from .training import _validation_probe
+
+        self.growth, self.provider, self.criterion = growth, provider, criterion
+        self.options, self.device, self.amp_dtype = options, device, amp_dtype
+        self.reuse_features = getattr(provider, "kind", None) == GLOBAL_FEATURE and not options["physical_response_weight"]
+
+        def probe(loader, setting, offset):
+            streaming = all(isinstance(segment, SimulationMembers) for segment in loader.dataset.segments)
+            seed = options["training_seed"] + offset if streaming else None
+            return _validation_probe(loader, options["batch_size"], options[setting], seed=seed)
+
+        train, validation = loaders
+        self.train = probe(train, "training_probe_batches_per_product", 1)
+        self.validation = probe(validation, "growth_validation_probe_batches_per_product", 2)
+        self.historical = (probe(historical, "historical_probe_batches_per_product", 3)
+                           if historical is not None else self.validation)
+        self.historical_panels = {
+            name: (self.historical if loader is historical else probe(loader, "historical_probe_batches_per_product", 3))
+            for name, loader in (historical_panels or {}).items()
+        }
+        self.identity = {"train": _probe_identity(self.train), "validation": _probe_identity(self.validation),
+                         "historical": _probe_identity(self.historical),
+                         "historical_stages": {name: _probe_identity(panel)
+                                               for name, panel in self.historical_panels.items()}}
+        self.historical_scope = "historical_validation" if historical is not None else "active_validation"
+
+    def restore_progress(self, progress):
+        if progress.setdefault("growth_probes", self.identity) != self.identity:
+            raise ValueError("Growth probe membership changed since the checkpoint was saved")
+
+    def next_step(self, progress):
+        if not self.growth.monitor_only and progress.get("growth_evaluations", 0) >= self.options["max_growth_evaluations"]:
+            return math.inf
+        last = progress.get("last_growth_check_step", self.growth.last_monitor_step)
+        return max(1, self.growth.warmup_steps, last + self.growth.monitoring_interval_steps if last >= 0 else 1)
+
+    def check(self, current, progress, persist, output, stage, epoch, log, replay, teacher):
+        if progress["optimizer_steps"] < self.next_step(progress) and "pending_growth" not in progress:
+            return current
+
+        steps = progress["optimizer_steps"]
+        pending = progress.get("pending_growth")
+        model, optimizer, scheduler = current
+        options = self.options
+        device, amp_dtype = self.device, self.amp_dtype
+        criterion, provider, growth = self.criterion, self.provider, self.growth
+        started = perf_counter()
+        train = _probe_features(self.train, provider, device) if self.reuse_features else self.train
+        probe_seconds = perf_counter() - started
+        if pending is None:
+            metrics, prediction, labels = _training_probe(model, provider, criterion, train, device, amp_dtype)
+            monitor = growth.monitor(steps, metrics["data_loss"], metrics["samples"], model.num_experts)
+            progress.update(last_growth_check_step=steps, epoch_growth_monitor=monitor)
+            log.record({"event": "growth_monitor", "stage": stage, "epoch": epoch + 1,
+                        "optimizer_steps": steps, "monitor": monitor, "training_probe": metrics})
+            if not monitor["triggered"] or prediction is None:
+                return current
+            proposal = growth.propose(model, prediction, labels, criterion, step=steps, monitor_event=monitor)
+            if not proposal["ready"] or not options["candidate_training"]:
+                log.record({"event": "growth_proposal", "stage": stage, "proposal": proposal})
+                return current
+            progress["pending_growth"] = proposal
+        else:
+            proposal = pending
+
+        before = output / f"before-{proposal['candidate_id']}.pt"
+        birth = output / f"birth-{proposal['candidate_id']}.pt"
+        if pending is None or not before.exists():
+            persist(before, current=current)
+        persist(output / "last.pt", current=current)
+        selected, candidate_optimizer, record = self.compare(model, optimizer, proposal, train, replay, teacher,
+                                                              stage, epoch + 1, birth)
+        if selected is not model:
+            from .training import _scheduler
+
+            next_optimizer = _migrate_optimizer(model, selected, optimizer, candidate_optimizer, criterion, options)
+            next_scheduler = _scheduler(next_optimizer, options, options["epochs"])
+            if next_scheduler is not None:
+                next_scheduler.load_state_dict(scheduler.state_dict())
+            for target, source in zip(next_optimizer.param_groups, optimizer.param_groups):
+                target.update({key: value for key, value in source.items() if key != "params"})
+            current = selected, next_optimizer, next_scheduler
+            record.update(before_checkpoint=str(before.resolve()), birth_checkpoint=str(birth.resolve()))
+        cost = record["candidate_cost"]
+        cost.update(training_probe_preparation_seconds=probe_seconds, seconds=perf_counter() - started)
+        total = progress.setdefault("growth_cost", {"training_samples": 0, "optimizer_steps": 0})
+        for key in total:
+            total[key] += cost[key]
+        progress["growth_evaluations"] = progress.get("growth_evaluations", 0) + 1
+        progress.pop("pending_growth")
+        progress["history"].append(record)
+        if selected is not model:
+            persist(birth, current=current)
+        persist(output / "last.pt", current=current)
+        log.record(record)
+        log.summary(f"Growth {record['decision']['status']} | step {steps:,} | experts {selected.num_experts} | "
+                    f"{cost['optimizer_steps']} candidate updates | {cost['seconds']:.1f}s")
+        return current
+
+    def compare(self, model, optimizer, proposal, train, replay, teacher, stage, epoch, birth):
+        from .training import _optimizer, run_epoch
+
+        options, criterion, provider = self.options, self.criterion, self.provider
+        device, amp_dtype = self.device, self.amp_dtype
+        steps = proposal["step"]
+        modes = CANDIDATE_MODES
+        candidates, optimizers, reports = {}, {}, {}
+        candidate_options = {**options, "learning_rate": options["candidate_learning_rate"]}
+        for mode in modes:
+            started = perf_counter()
+            digest = sha256()
+            with isolated_candidate_rng(device, options["training_seed"] + steps):
+                candidate = CandidateTrainer(model, proposal["parent"], proposal["candidate_id"], mode)
+                candidate_criterion = deepcopy(criterion).requires_grad_(False).eval()
+                candidate_optimizer = _optimizer(candidate.model, candidate_criterion, candidate_options)
+                if mode == "fixed_k_continued":
+                    _copy_live_optimizer_state(model, optimizer, candidate, candidate_optimizer)
+                metrics = run_epoch(
+                    candidate.model, provider, candidate_criterion,
+                    _candidate_batches(train, digest, options["candidate_max_batches"] or 2 * options["candidate_steps"]),
+                    device, amp_dtype, optimizer=candidate_optimizer, options=candidate_options, replay_loaders=replay,
+                    replay_seed=options["training_seed"] + steps, teacher=teacher, candidate=candidate,
+                    max_steps=options["candidate_steps"], strict_batches=self.train.dataset.streaming,
+                )
+            reports[mode] = {"optimizer_steps": metrics["optimizer_steps"], "samples": metrics["samples"],
+                             "requested_optimizer_steps": options["candidate_steps"],
+                             "skipped_nonfinite_gradients": metrics["skipped_nonfinite_gradients"],
+                             "seconds": perf_counter() - started, "member_sha256": digest.hexdigest(),
+                             "trainable_parameters": candidate.trainable_parameter_count,
+                             "total_parameters": candidate.total_parameter_count,
+                             "optimizer_initialization": ("independent_live_state_copy" if mode == "fixed_k_continued"
+                                                          else "fresh")}
+            candidate.model.router.set_temperature(float(model.router.temperature))
+            candidates[mode], optimizers[mode] = candidate, candidate_optimizer
+
+        prepared, evaluated = {}, {}
+        validation_feature_seconds = 0.
+
+        def evaluate(loader):
+            nonlocal validation_feature_seconds
+            if loader not in evaluated:
+                started = perf_counter()
+                data = _probe_features(loader, provider, device) if self.reuse_features else loader
+                validation_feature_seconds += perf_counter() - started
+                prepared[loader] = data
+                models = {"live": model, **{name: candidate.model for name, candidate in candidates.items()}}
+                evaluated[loader] = {name: run_epoch(net, provider, criterion, data, device, amp_dtype,
+                                                     strict_batches=loader.dataset.streaming)
+                                     for name, net in models.items()}
+            return evaluated[loader]
+
+        target = evaluate(self.validation)
+        historical = evaluate(self.historical)
+        panels = {name: evaluate(loader) for name, loader in self.historical_panels.items()}
+        best_fixed = min(modes[:-1], key=lambda name: target[name]["weighted_normalized_mse"])
+        paired = _paired_improvement(candidates["growing_k"].model, candidates[best_fixed].model,
+                                     provider, criterion, prepared[self.validation], device, amp_dtype)
+        selected, decision = self.growth.decide_comparison(
+            model, candidates, target, historical, proposal=proposal, training_reports=reports,
+            paired_improvement=paired, step=steps, birth_checkpoint=birth, historical_stage_validation=panels,
+        )
+        decision["historical_scope"] = self.historical_scope
+        if selected is not model:
+            selected.expert_records[-1]["creation_stage"] = stage
+        return selected, optimizers["growing_k"], {
+            "event": "growth", "stage": stage, "epoch": epoch, "optimizer_steps": steps, "proposal": proposal,
+            "decision": decision, "target_validation": target, "historical_validation": historical,
+            "historical_stage_validation": panels, "training_reports": reports,
+            "growth_validation_members_sha256": self.identity["validation"]["members_sha256"],
+            "expert_count": selected.num_experts,
+            "candidate_cost": {"training_samples": sum(report["samples"] for report in reports.values()),
+                               "optimizer_steps": sum(report["optimizer_steps"] for report in reports.values()),
+                               "training_probe_samples": self.identity["train"]["samples"],
+                               "validation_probe_samples": sum(item["live"]["samples"] for item in evaluated.values()),
+                               "validation_probe_preparation_seconds": validation_feature_seconds},
+        }
+
+
 def fit_with_growth(
     model, provider, criterion, loaders, replay, historical, config, options, stage, resume, teacher,
-    device, amp_dtype, output, history, provenance, log=None, *, historical_panels=None,
+    device, amp_dtype, output, history, provenance, log=None, *, historical_panels=None, stop_after_steps=None,
 ):
-    from .training import (_checkpoint_progress, _export_metrics, _optimizer, _pass_batches,
-                           _scheduler, _validation_probe, AnchorReservoir, EpochMetrics, run_epoch)
+    from .training import (_checkpoint_progress, _epoch_summary, _export_metrics, _optimizer, _pass_batches,
+                           _scheduler, _update_early_stopping, _validation_score, AnchorReservoir, EpochMetrics,
+                           run_epoch)
 
     output.mkdir(parents=True, exist_ok=True)
     log = log or TrainingLog(output)
-    growth_options = dict(options["growth"])
-    mode = growth_options.pop("mode")
-    growth_options["monitor_only"] = mode != "evaluate"
-    growth = GrowthManager(max_experts=options["max_experts"], **growth_options)
+    epochs, patience = options["epochs"], options["patience"]
+    growth = GrowthManager(max_experts=options["max_experts"],
+                           **{key: value for key, value in options["growth"].items() if key != "mode"})
+    evaluation = GrowthEvaluation(growth, provider, criterion, loaders, options, device, amp_dtype,
+                                  historical=historical, historical_panels=historical_panels)
     optimizer = _optimizer(model, criterion, options)
-    scheduler = _scheduler(optimizer, options, options["epochs"])
+    scheduler = _scheduler(optimizer, options, epochs)
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
-    progress = {"epoch": 0, "batch": 0, "optimizer_steps": 0, "best_score": None,
-                "train_stats": None, "growth_evaluations": 0}
+    progress = {"epoch": 0, "batch": 0, "optimizer_steps": 0, "best_score": None, "best_epoch": None,
+                "best_epoch_score": None, "stale_epochs": 0, "train_stats": None, "growth_evaluations": 0}
     if resume:
-        progress.update(resume["progress"])
+        saved = resume["progress"]
+        progress.update(deepcopy(saved))
+        if "stale_epochs" not in saved:
+            for record in (row for row in history if row["event"] == "epoch"):
+                _update_early_stopping(progress, _validation_score(record["validation"], options), options)
+                if record["best_checkpoint"]:
+                    progress["best_epoch"] = record["epoch"]
         optimizer.load_state_dict(resume["optimizer"])
         if scheduler is not None and resume["scheduler"] is not None:
             scheduler.load_state_dict(resume["scheduler"])
@@ -143,222 +360,109 @@ def fit_with_growth(
         growth.load_state_dict(resume["growth"])
         restore_rng(resume["rng"], device)
     progress.update(history=history, data_provenance=provenance)
+    evaluation.restore_progress(progress)
     train, validation = loaders
-    probe = _validation_probe(train, options["batch_size"], options["training_probe_batches_per_product"])
-    if probe is None:
-        raise ValueError("Growth monitoring requires a fixed Training probe")
-    selection_probe = _validation_probe(validation, options["batch_size"],
-                                        options["validation_probe_batches_per_product"])
-    growth_validation = _validation_probe(validation, options["batch_size"],
-                                          options["growth_validation_probe_batches_per_product"])
-    historical_probe = (_validation_probe(historical, options["batch_size"],
-                                          options["historical_probe_batches_per_product"])
-                        if historical is not None else None)
-    historical_stage_probes = {
-        name: (_validation_probe(loader, options["batch_size"],
-                                 options["historical_probe_batches_per_product"]) or loader)
-        for name, loader in (historical_panels or {}).items()}
-    growth_validation = growth_validation or validation
-    historical_loader = historical_probe or historical or growth_validation
-    growth_validation_members_sha256 = sha256(json.dumps(
-        list(growth_validation.batch_sampler), separators=(",", ":")).encode()).hexdigest()
 
-    def persist(path, growth_state=None):
-        save_checkpoint(path, model, provider, config, stage=stage, criterion=criterion, optimizer=optimizer,
-                        scheduler=scheduler, scaler=scaler, progress=_checkpoint_progress(progress),
-                        growth=growth if growth_state is None else growth_state,
+    def persist(path, *, current=None):
+        net, optim, schedule = current or (model, optimizer, scheduler)
+        save_checkpoint(path, net, provider, config, stage=stage, criterion=criterion, optimizer=optim,
+                        scheduler=schedule, scaler=scaler, progress=_checkpoint_progress(progress), growth=growth,
                         teacher=None if teacher is None else {"model_config": teacher.metadata(),
                                                               "model": teacher.state_dict()})
 
-    for epoch in range(progress["epoch"], options["epochs"]):
+    for epoch in range(progress["epoch"], epochs):
+        if patience and progress["stale_epochs"] >= patience:
+            break
+        seed = options["training_seed"] + epoch
         if not progress["batch"]:
-            seed_everything(options["training_seed"] + epoch)
+            seed_everything(seed)
         anchor_count = min(options["anchor_count"], model.signatures.anchors.shape[1])
-        anchors = (AnchorReservoir(anchor_count, options["training_seed"], train.dataset.provenance,
-                                   provider.provenance)
+        anchors = (AnchorReservoir(anchor_count, options["training_seed"], train.dataset.provenance, provider.provenance)
                    if anchor_count and epoch == 0 and not bool(model.signatures.anchor_mask.any()) else None)
         if anchors is not None and progress.get("anchor_state") is not None:
             anchors.selected, generator_state = progress["anchor_state"]
             anchors.generator.set_state(generator_state)
         stats = EpochMetrics(criterion)
-        if progress.get("train_stats") is not None:
+        if progress["train_stats"] is not None:
             stats.load_state_dict(progress["train_stats"])
-        batches = iter(_pass_batches(train, options["training_seed"] + epoch, progress["batch"]))
-        while True:
-            before_batch = progress["batch"]
-            base_step = progress["optimizer_steps"] - stats.optimizer_steps
-            next_monitor = max(growth.warmup_steps,
-                               growth.last_monitor_step + growth.monitoring_interval_steps)
-            if growth.last_monitor_step < 0 and progress["optimizer_steps"] >= growth.warmup_steps:
-                next_monitor = progress["optimizer_steps"] + 1
-            target_step = max(progress["optimizer_steps"] + 1, next_monitor)
+        batches = _pass_batches(train, seed, progress["batch"])
+        replay_state = progress.setdefault("replay_state", {})
 
-            def on_step(current, updated):
-                progress["batch"] += 1
-                progress["optimizer_steps"] = base_step + current.optimizer_steps
-                if updated and progress["optimizer_steps"] % options["checkpoint_interval_steps"] == 0:
-                    progress["train_stats"] = current.state_dict()
-                    if anchors is not None:
-                        progress["anchor_state"] = (anchors.selected, anchors.generator.get_state())
-                    persist(output / "last.pt")
-
-            result = run_epoch(
-                model, provider, criterion, batches, device, amp_dtype, optimizer=optimizer, scaler=scaler,
-                options=options, replay_loaders=replay, replay_seed=options["training_seed"] + epoch,
-                step_offset=base_step, teacher=teacher, anchors=anchors, stats=stats, on_step=on_step,
-                on_warning=log.failure, max_steps=target_step - base_step,
-                require_samples=False, strict_batches=train.dataset.streaming,
-            )
-            if progress["batch"] == before_batch:
-                break
-            if progress["optimizer_steps"] < target_step:
-                continue
-            probe_metrics, probe_output, probe_batch = _training_probe(
-                model, provider, criterion, probe, device, amp_dtype)
-            monitor = growth.monitor(progress["optimizer_steps"], probe_metrics["data_loss"],
-                                     probe_metrics["samples"], model.num_experts)
-            log.record({"event": "growth_monitor", "stage": stage, "epoch": epoch + 1,
-                        "optimizer_steps": progress["optimizer_steps"], "monitor": monitor,
-                        "training_probe": probe_metrics})
-            if not monitor["triggered"] or probe_output is None:
-                continue
-            if progress["growth_evaluations"] >= options["max_growth_evaluations"]:
-                log.record({"event": "growth_skipped", "reason": "max_growth_evaluations",
-                            "optimizer_steps": progress["optimizer_steps"]})
-                continue
-            proposal = growth.propose(model, probe_output, probe_batch, criterion,
-                                      step=progress["optimizer_steps"], monitor_event=monitor)
-            if not proposal["ready"] or not options["candidate_training"]:
-                log.record({"event": "growth_proposal", "stage": stage, "proposal": proposal})
-                continue
-            if historical is None:
-                historical_scope = "active_validation"
-            else:
-                historical_scope = "historical_validation"
-            candidates, candidate_optimizers, training_reports = {}, {}, {}
-            progress["growth_evaluations"] += 1
-            candidate_options = {**options, "learning_rate": options["candidate_learning_rate"]}
-            for candidate_mode in CANDIDATE_MODES:
-                candidate = CandidateTrainer(model, proposal["parent"], proposal["candidate_id"], candidate_mode)
-                candidate_criterion = deepcopy(criterion).requires_grad_(False).eval()
-                candidate_optimizer = _optimizer(candidate.model, candidate_criterion, candidate_options)
-                if candidate_mode == "fixed_k_continued":
-                    _copy_live_optimizer_state(model, optimizer, candidate, candidate_optimizer)
-                candidate_scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
-                member_digest = sha256()
-                started = perf_counter()
-                with isolated_candidate_rng(device, options["training_seed"] + progress["optimizer_steps"]):
-                    candidate_metrics = run_epoch(
-                        candidate.model, provider, candidate_criterion,
-                        _candidate_batches(probe, member_digest, options["candidate_max_batches"] or
-                                           2 * options["candidate_steps"]),
-                        device, amp_dtype, optimizer=candidate_optimizer, scaler=candidate_scaler,
-                        options=candidate_options, replay_loaders=replay,
-                        replay_seed=options["training_seed"] + progress["optimizer_steps"], teacher=teacher,
-                        candidate=candidate, max_steps=options["candidate_steps"],
-                        strict_batches=train.dataset.streaming,
-                    )
-                training_reports[candidate_mode] = {
-                    "optimizer_steps": candidate_metrics["optimizer_steps"], "samples": candidate_metrics["samples"],
-                    "requested_optimizer_steps": options["candidate_steps"],
-                    "skipped_nonfinite_gradients": candidate_metrics["skipped_nonfinite_gradients"],
-                    "seconds": perf_counter() - started, "member_sha256": member_digest.hexdigest(),
-                    "trainable_parameters": candidate.trainable_parameter_count,
-                    "total_parameters": candidate.total_parameter_count,
-                    "optimizer_initialization": ("independent_live_state_copy" if candidate_mode == "fixed_k_continued"
-                                                 else "fresh"),
-                }
-                candidates[candidate_mode] = candidate
-                candidate_optimizers[candidate_mode] = candidate_optimizer
-            target_validation = {"live": run_epoch(model, provider, criterion, growth_validation, device, amp_dtype)}
-            historical_validation = {"live": run_epoch(model, provider, criterion, historical_loader, device, amp_dtype)}
-            for candidate_mode, candidate in candidates.items():
-                candidate.model.router.set_temperature(float(model.router.temperature))
-                target_validation[candidate_mode] = run_epoch(
-                    candidate.model, provider, criterion, growth_validation, device, amp_dtype)
-                historical_validation[candidate_mode] = run_epoch(
-                    candidate.model, provider, criterion, historical_loader, device, amp_dtype)
-            historical_stage_validation = {}
-            for name, panel in historical_stage_probes.items():
-                stage_metrics = {"live": run_epoch(model, provider, criterion, panel, device, amp_dtype)}
-                for candidate_mode, candidate in candidates.items():
-                    stage_metrics[candidate_mode] = run_epoch(
-                        candidate.model, provider, criterion, panel, device, amp_dtype)
-                historical_stage_validation[name] = stage_metrics
-            best_fixed = min(CANDIDATE_MODES[:-1],
-                             key=lambda name: target_validation[name]["weighted_normalized_mse"])
-            paired = _paired_improvement(candidates["growing_k"].model, candidates[best_fixed].model,
-                                         provider, criterion, growth_validation, device, amp_dtype)
-            before_state = growth.state_dict()
-            before_path = output / f"before-{proposal['candidate_id']}.pt"
-            birth_path = output / f"birth-{proposal['candidate_id']}.pt"
-            selected, decision = growth.decide_comparison(
-                model, candidates, target_validation, historical_validation, proposal=proposal,
-                training_reports=training_reports, paired_improvement=paired, step=progress["optimizer_steps"],
-                birth_checkpoint=birth_path,
-                historical_stage_validation=historical_stage_validation,
-            )
-            decision["historical_scope"] = historical_scope
+        def save_train_state():
             progress["train_stats"] = stats.state_dict()
             if anchors is not None:
                 progress["anchor_state"] = (anchors.selected, anchors.generator.get_state())
-            if selected is not model:
-                # Preserve the exact pre-adaptation function for paired anchor diagnostics.
-                persist(before_path, before_state)
-                next_optimizer = _migrate_optimizer(model, candidates["growing_k"], optimizer,
-                                                    candidate_optimizers["growing_k"], criterion, options)
-                model, optimizer = selected, next_optimizer
-                if scheduler is not None:
-                    state = scheduler.state_dict()
-                    scheduler = _scheduler(optimizer, options, options["epochs"])
-                    scheduler.load_state_dict(state)
-            record = {"event": "growth", "stage": stage, "epoch": epoch + 1,
-                      "optimizer_steps": progress["optimizer_steps"], "proposal": proposal,
-                      "decision": decision, "target_validation": target_validation,
-                      "historical_validation": historical_validation,
-                      "historical_stage_validation": historical_stage_validation,
-                      "training_reports": training_reports,
-                      "growth_validation_members_sha256": growth_validation_members_sha256,
-                      "expert_count": model.num_experts}
-            if decision["status"] == "accepted":
-                record.update(before_checkpoint=str(before_path.resolve()), birth_checkpoint=str(birth_path.resolve()))
-            history.append(record)
-            log.record(record)
-            if decision["status"] == "accepted":
-                persist(birth_path)
-            persist(output / "last.pt")
-        if train.dataset.streaming and result["samples"] != len(train.dataset):
+
+        while True:
+            step = progress["optimizer_steps"]
+            target = evaluation.next_step(progress)
+            if step >= target or "pending_growth" in progress:
+                save_train_state()
+                model, optimizer, scheduler = evaluation.check(
+                    (model, optimizer, scheduler), progress, persist, output, stage, epoch, log, replay, teacher)
+                target = evaluation.next_step(progress)
+            if stop_after_steps is not None:
+                if step >= stop_after_steps:
+                    save_train_state()
+                    persist(output / "last.pt")
+                    return {"checkpoint": str(output / "last.pt"), "best_checkpoint": progress.get("best_checkpoint"),
+                            "experts": model.num_experts, "history": history}
+                target = min(target, stop_after_steps)
+            before_batch = progress["batch"]
+            base_step = step - stats.optimizer_steps
+
+            def on_step(current, updated):
+                progress.update(batch=progress["batch"] + 1, optimizer_steps=base_step + current.optimizer_steps)
+                if updated and progress["optimizer_steps"] % options["checkpoint_interval_steps"] == 0:
+                    save_train_state()
+                    persist(output / "last.pt")
+
+            run_epoch(model, provider, criterion, batches, device, amp_dtype, optimizer=optimizer, scaler=scaler,
+                      options=options, replay_loaders=replay, replay_state=replay_state, replay_seed=seed,
+                      step_offset=base_step, teacher=teacher, anchors=anchors, stats=stats, on_step=on_step,
+                      on_warning=log.failure, max_steps=target - base_step,
+                      require_samples=False, strict_batches=train.dataset.streaming)
+            if progress["batch"] == before_batch:
+                break
+        train_metrics = stats.result(model.num_experts)
+        if train_metrics["samples"] != len(train.dataset):
             raise RuntimeError("Growth training did not consume the full frozen Training manifest")
         if anchors is not None:
             anchors.apply(model)
             model.refresh_fingerprints()
             progress.pop("anchor_state", None)
-        train_metrics = stats.result(model.num_experts)
         validation_metrics = run_epoch(model, provider, criterion, validation, device, amp_dtype,
                                        strict_batches=validation.dataset.streaming)
-        selected = (run_epoch(model, provider, criterion, selection_probe, device, amp_dtype)
-                    if selection_probe is not None else validation_metrics)
-        score = selected["weighted_normalized_mse"]
+        if validation_metrics["samples"] != len(validation.dataset):
+            raise RuntimeError("Growth validation did not consume the full frozen Validation manifest")
+        score = _validation_score(validation_metrics, options)
         if score is None or not math.isfinite(score):
             raise FloatingPointError("Validation model-selection score is not finite")
+        early = _update_early_stopping(progress, score, options)
         if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step(score)
         elif scheduler is not None:
             scheduler.step()
         progress.update(epoch=epoch + 1, batch=0, train_stats=None)
+        progress.pop("replay_state")
         best = progress["best_score"] is None or score < progress["best_score"]
         if best:
-            progress.update(best_score=score, best_checkpoint=str((output / "best.pt").resolve()))
-            persist(output / "best.pt")
-        record = {"event": "epoch", "stage": stage, "epoch": epoch + 1, "epochs": options["epochs"],
+            progress.update(best_score=score, best_epoch=epoch + 1, best_checkpoint=str((output / "best.pt").resolve()))
+        record = {"event": "epoch", "stage": stage, "epoch": epoch + 1, "epochs": epochs,
                   "optimizer_steps": progress["optimizer_steps"], "expert_count": model.num_experts,
                   "temperature": float(model.router.temperature), "train": train_metrics,
-                  "validation": validation_metrics, "validation_probe": selected if selection_probe else None,
-                  "score": score, "best_checkpoint": best,
+                  "validation": validation_metrics, "score": score, "best_checkpoint": best,
+                  "best_epoch": progress["best_epoch"], "early_stopping": early,
                   "learning_rates": [group["lr"] for group in optimizer.param_groups]}
+        monitor = progress.pop("epoch_growth_monitor", None)
+        if monitor is not None:
+            record["growth_monitor"] = monitor
         history.append(record)
+        if best:
+            persist(output / "best.pt")
         persist(output / "last.pt")
         _export_metrics(output, history)
         log.record(record)
+        _epoch_summary(log, record, epochs)
     return {"checkpoint": str(output / "last.pt"), "best_checkpoint": progress.get("best_checkpoint"),
             "experts": model.num_experts, "history": history}

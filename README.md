@@ -112,7 +112,14 @@ Full-data 命令同样支持四个 `--model` 值，可用 `--epochs` 指定较�
 
 ### Temporal Physics Contrastive Learning
 
-两个 CL 分支默认关闭。以下命令用相同的 batch size 和验证配置运行三组消融，结果写入独立目录。用 `--resume` 恢复时须传入同一组实验参数。也可在 YAML 的 `contrastive.global` 和 `contrastive.local` 下独立配置开关与超参数。
+两个 CL 分支默认关闭。在 GPU 终端运行根目录脚本即可依次训练 Global CL 和 Global + Local CL。脚本自动激活 `fm`，训练与验证 batch size 分别为 2,048 和 1,024。重新运行同一脚本会从已有的 `last.pt` 继续，日志分别写入 `$ae_root/nohup/`。
+
+```bash
+chmod +x run_global_ae_cl.sh
+./run_global_ae_cl.sh
+```
+
+以下命令可手动运行三组消融，结果写入独立目录。用 `--resume` 恢复时须传入同一组实验参数。也可在 YAML 的 `contrastive.global` 和 `contrastive.local` 下独立配置开关与超参数。
 
 ```bash
 for ablation in off global global-local; do
@@ -261,6 +268,10 @@ nohup ./run_simulation.sh resume >> log/moe-simulation.log 2>&1 &
 ```
 
 FLUXNET、Chamber 的历史划分及观测特征缓存继续用于对照。MoE 微调通过 `--checkpoint` 继承模型和 Training 标签尺度，独立观测试验使用 `--from-scratch`。Raw-only、Random、JEPA 和其他 AE 保留供消融。历史 Simulation 全量和空间采样清单可用于追查已完成的实验。
+
+固定 K=4 的 Simulation 实验已完成 47 轮，完整 Validation 选出第 46 轮。FLUXNET + Chamber 正式微调继承该 `best.pt`，启用四候选 Expert Growth，最多 100 轮，完整 Validation 的早停 patience 为 5。Testing 在训练结束后读取选出的 `best.pt`。 [正式微调命令与阈值](moe/README.md#fluxnet--chamber-正式微调)
+
+后续 Growing Simulation 使用独立配置和运行目录。固定 Training、Validation 探针用于四候选比较，主训练沿用原无放回采样和每轮完整 Validation。 [Growing Simulation 配置和命令](moe/README.md#growing-simulation-正式配置)
 
 ## Task 6B 时序基线
 

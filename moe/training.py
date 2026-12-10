@@ -269,8 +269,10 @@ class EpochMetrics:
                 mass = float(row[-1])
                 if mass:
                     entropy = float(row[-2]) / mass
-                    result["expert_weights"][task] = (row[:num_experts] / mass).tolist()
-                    result["expert_utilization"][task] = (row[num_experts:2 * num_experts] / mass).tolist()
+                    count = (len(row) - 2) // 2
+                    padding = [0.] * (num_experts - count)
+                    result["expert_weights"][task] = (row[:count] / mass).tolist() + padding
+                    result["expert_utilization"][task] = (row[count:2 * count] / mass).tolist() + padding
                     result["router_entropy"][task] = entropy
                     result["effective_experts"][task] = math.exp(entropy)
         result.update(batches=self.batches, batches_by_task=dict(self.batch_tasks), optimizer_steps=self.optimizer_steps,
@@ -682,33 +684,56 @@ def _epoch_summary(log, record, epochs):
                 utilization = [round(value, 4) for value in metrics["expert_utilization"][task]]
                 log.summary(f"  {task} | router {[round(value, 4) for value in weights]} | "
                             f"utilization {utilization} | entropy {show(metrics['router_entropy'][task])}")
+    if "early_stopping" in record:
         log.summary(f"Experts {record['expert_count']} | best epoch {record['best_epoch']} | "
                     f"early stopping {record['early_stopping']} | growth {record.get('growth_monitor', {})}")
 
 
-def _validation_probe(loader, batch_size, batches_per_product):
+def _validation_probe(loader, batch_size, batches_per_product, *, seed=None):
     if not batches_per_product:
         return None
-    batches, offset = [], 0
-    for segment in loader.dataset.segments:
-        lengths = getattr(segment, "shard_lengths", [len(segment)])
-        rows = np.cumsum([0, *lengths]).tolist()
-        counts = np.cumsum([(length + batch_size - 1) // batch_size for length in lengths]).tolist()
-        if counts and counts[-1]:
-            for ordinal in np.linspace(0, counts[-1] - 1, min(counts[-1], batches_per_product), dtype=np.int64):
-                shard = bisect_right(counts, ordinal)
-                local = int(ordinal) - (counts[shard - 1] if shard else 0)
-                start = rows[shard] + local * batch_size
-                stop = min(start + batch_size, rows[shard + 1])
-                batches.append(list(range(start + offset, stop + offset)))
-        offset += len(segment)
+    if seed is not None:
+        # Sample ranks directly from the frozen pool. A probe must never walk
+        # or advance the live epoch sampler.
+        count = min(len(loader.dataset), batch_size * batches_per_product * len(loader.dataset.segments))
+        rng = np.random.default_rng(seed)
+        ranks = rng.choice(len(loader.dataset), count, replace=False).astype(np.uint32)
+        sampler = SimulationEpochSampler(loader.dataset, batch_size, training=False)
+        batches = sampler.order_members(ranks, 0)
+        batches = [batches[start:start + batch_size].tolist() for start in range(0, count, batch_size)]
+    else:
+        batches, offset = [], 0
+        for segment in loader.dataset.segments:
+            lengths = getattr(segment, "shard_lengths", [len(segment)])
+            rows = np.cumsum([0, *lengths]).tolist()
+            counts = np.cumsum([(length + batch_size - 1) // batch_size for length in lengths]).tolist()
+            if counts and counts[-1]:
+                for ordinal in np.linspace(0, counts[-1] - 1, min(counts[-1], batches_per_product), dtype=np.int64):
+                    shard = bisect_right(counts, ordinal)
+                    local = int(ordinal) - (counts[shard - 1] if shard else 0)
+                    start = rows[shard] + local * batch_size
+                    stop = min(start + batch_size, rows[shard + 1])
+                    batches.append(list(range(start + offset, stop + offset)))
+            offset += len(segment)
     return DataLoader(loader.dataset, batch_sampler=batches, collate_fn=loader.collate_fn,
-                      num_workers=loader.num_workers, generator=torch.Generator())
+                      num_workers=loader.num_workers, generator=torch.Generator(),
+                      pin_memory=loader.pin_memory, prefetch_factor=loader.prefetch_factor)
 
 
 def _validation_score(metrics, options):
     selected = metrics.get("site_equal", {}) if options.get("validation_weighting") == "site_equal" else metrics
     return selected.get("weighted_normalized_mse")
+
+
+def _update_early_stopping(progress, score, options):
+    previous = progress["best_epoch_score"]
+    min_delta, patience = options.get("min_delta", 0.0), options.get("patience", 0)
+    if previous is None or score < previous - min_delta:
+        progress.update(best_epoch_score=score, stale_epochs=0)
+    else:
+        progress["stale_epochs"] += 1
+    return {"patience": patience, "min_delta": min_delta, "stale_epochs": progress["stale_epochs"],
+            "stopped": bool(patience and progress["stale_epochs"] >= patience)}
 
 
 def _fit(
@@ -723,10 +748,14 @@ def _fit(
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
     train, validation = loaders
     simulation = isinstance(train.batch_sampler, SimulationEpochSampler)
-    growth = None
-    if simulation and options["growth"]["mode"] == "monitor":
+    growth = evaluation = None
+    if simulation and options["growth"]["mode"] in ("monitor", "evaluate"):
         growth = GrowthManager(max_experts=options["max_experts"],
                                **{key: value for key, value in options["growth"].items() if key != "mode"})
+        if options["growth"]["mode"] == "evaluate":
+            from .growth_run import GrowthEvaluation
+
+            evaluation = GrowthEvaluation(growth, encoder, criterion, loaders, options, device, amp_dtype)
     progress = {"epoch": 0, "optimizer_steps": 0, "best_score": None, "best_epoch_score": None, "stale_epochs": 0}
     if resume:
         progress.update(resume["progress"])
@@ -737,7 +766,14 @@ def _fit(
         if growth is not None:
             growth.load_state_dict(resume["growth"])
         restore_rng(resume["rng"], device)
+        if simulation and "completed_train_pass" in progress:
+            sampler = train.batch_sampler
+            sampler.set_epoch(progress["epoch"])
+            if sampler.progress(sampler.total_batches) != progress.get("simulation_sampling"):
+                raise ValueError("Simulation checkpoint cursor or ordered epoch membership changed")
     progress.update(history=history, data_provenance=provenance)
+    if evaluation is not None:
+        evaluation.restore_progress(progress)
 
     probe = _validation_probe(validation, options["batch_size"], options.get("validation_probe_batches_per_product", 0))
     seed = options["training_seed"]
@@ -746,9 +782,10 @@ def _fit(
     validation_interval = options.get("validation_interval_steps", 0)
     log_interval = options.get("log_interval_steps", 0)
 
-    def persist(path):
-        save_checkpoint(path, model, encoder, config, stage=stage, criterion=criterion, optimizer=optimizer,
-                        scheduler=scheduler, scaler=scaler, progress=_checkpoint_progress(progress),
+    def persist(path, *, current=None):
+        net, optim, schedule = current or (model, optimizer, scheduler)
+        save_checkpoint(path, net, encoder, config, stage=stage, criterion=criterion, optimizer=optim,
+                        scheduler=schedule, scaler=scaler, progress=_checkpoint_progress(progress),
                         teacher=_teacher_state(teacher), growth=growth)
 
     def consider(metrics):
@@ -860,6 +897,9 @@ def _fit(
             progress.pop("data_scan", None)
             persist(output / "last.pt")
         train_metrics = progress["completed_train_pass"]
+        if evaluation is not None:
+            model, optimizer, scheduler = evaluation.check(
+                (model, optimizer, scheduler), progress, persist, output, stage, epoch, log, replay, teacher)
         validation_metrics = scan(validation, "validation", epoch)
         selection = evaluate_selection(epoch) if probe is not None else validation_metrics
         if probe is not None:
@@ -870,11 +910,7 @@ def _fit(
         progress["epoch"] = epoch + 1
         progress.pop("completed_train_pass")
         progress.pop("data_scan", None)
-        previous = progress["best_epoch_score"]
-        if previous is None or score < previous - options.get("min_delta", 0.0):
-            progress.update(best_epoch_score=score, stale_epochs=0)
-        else:
-            progress["stale_epochs"] += 1
+        early = _update_early_stopping(progress, score, options)
         if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step(score)
         elif scheduler is not None:
@@ -889,10 +925,13 @@ def _fit(
                   "train": train_metrics, "validation": validation_metrics, "signatures": _diagnostics(model)}
         if simulation:
             record.update(sampling=progress["simulation_sampling"], expert_count=model.num_experts,
-                          best_epoch=progress["best_epoch"],
-                          early_stopping={"patience": patience, "stale_epochs": progress["stale_epochs"],
-                                          "stopped": bool(patience and progress["stale_epochs"] >= patience)})
-            if growth is not None:
+                          best_epoch=progress["best_epoch"], early_stopping=early)
+            if evaluation is not None:
+                monitor = progress.pop("epoch_growth_monitor", None)
+                if monitor is not None:
+                    record["growth_monitor"] = monitor
+                record["growth_cost_total"] = dict(progress.get("growth_cost", {}))
+            elif growth is not None:
                 record["growth_monitor"] = growth.monitor(progress["optimizer_steps"], score,
                                                          validation_metrics["samples"], model.num_experts)
         if probe is not None:
@@ -924,7 +963,8 @@ def _stage_loaders(data, partitions, options, encoder, gatherer, *, simulation=F
             if workers:
                 common["prefetch_factor"] = options.get("prefetch_factor", 1)
             if simulation:
-                sampler = SimulationEpochSampler(dataset, size, training=index == 0)
+                sampler = SimulationEpochSampler(dataset, size, training=index == 0,
+                                                 samples_per_epoch=options.get("samples_per_epoch", SAMPLES_PER_EPOCH))
                 if index:
                     sampler.set_epoch(0)
                 dataset.provenance["traversal"] = sampler.provenance
@@ -1121,6 +1161,12 @@ def _settings(config, stage):
     if options["growth"]["mode"] not in {"fixed", "monitor", "evaluate"}:
         raise ValueError("growth.mode must be fixed, monitor, or evaluate")
     options["growth"]["monitor_only"] = options["growth"]["mode"] != "evaluate"
+    if options["growth"]["mode"] == "evaluate" and options["candidate_training"]:
+        required = ("min_relative_improvement", "min_effect_size", "complexity_penalty",
+                    "max_historical_degradation", "min_improved_fraction")
+        missing = [key for key in required if options["growth"][key] is None]
+        if missing:
+            raise ValueError(f"growth.mode: evaluate requires explicit thresholds: {', '.join(missing)}")
     if stage == "continual":
         options = {**CONTINUAL_DEFAULTS, **options}
         _check_keys(options["growth_validation_data"], CACHE_OPTIONS, "growth_validation_data")
@@ -1136,12 +1182,12 @@ def _settings(config, stage):
         if (options["samples_per_epoch"] != SAMPLES_PER_EPOCH or options["prefetch_factor"] < 1
                 or options["validation_interval_steps"] or options["validation_probe_batches_per_product"]):
             raise ValueError("Simulation pretraining uses 2,000,000 samples per epoch and full epoch-end Validation")
-        if (options["growth"]["mode"] == "evaluate" or options["loss"] != "mse"
+        if (options["loss"] != "mse"
                 or any(weight != 1. for key in ("source_weights", "task_weights") for weight in options[key].values())
                 or options["calibration_sources"] or options["distillation_weight"]
                 or any(pool["weight"] for pool in options["replay"].values())
                 or any(options[f"{key}_weight"] for key in ("balance", "sign", "expert", "physical_response"))):
-            raise ValueError("Simulation pretraining requires sample-equal MSE and growth fixed or monitor-only")
+            raise ValueError("Simulation pretraining requires sample-equal MSE without replay or added losses")
     return encoder, model, data, options
 
 
@@ -1157,7 +1203,7 @@ def _without_cache_runtime(data):
 
 
 def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *, prepare_data=False, build_cache=False,
-                 from_scratch=False, simulation_panel=None, stop_after_steps=None):
+                 from_scratch=False, simulation_panel=None, simulation_panel_epoch_size=None, stop_after_steps=None):
     """Fit one stage, inspect its frozen partitions, or resume an offline embedding build."""
     if stage not in STAGE_SOURCES:
         raise ValueError(f"Unknown MoE training stage: {stage}")
@@ -1172,9 +1218,13 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     simulation = stage == "pretrain"
     feature_options = config.get("feature")
     global_features = bool(feature_options and feature_options.get("kind") == GLOBAL_FEATURE)
-    if (simulation_panel is not None and (not simulation or not fitting or output_dir is None)
-            or stop_after_steps is not None and (simulation_panel is None or stop_after_steps < 1)):
+    if simulation_panel is not None and (not simulation or not fitting or output_dir is None):
         raise ValueError("Bounded Simulation diagnostics require explicit real member ranks and an isolated output directory")
+    if simulation_panel_epoch_size is not None and (simulation_panel is None or simulation_panel_epoch_size < 1):
+        raise ValueError("Diagnostic epoch sizes require an explicit Simulation panel")
+    if stop_after_steps is not None and (not fitting or output_dir is None or stop_after_steps < 1
+                                         or (simulation and simulation_panel is None)):
+        raise ValueError("Step limits require an isolated diagnostic output and bounded Simulation members")
     if build_cache and (simulation or global_features):
         raise ValueError("Global Physics and Simulation pretraining use online features")
     if global_features and data["embedding_mode"] != "online":
@@ -1225,10 +1275,10 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             if index.is_file() and not feature_options.get("rectangle_index"):
                 feature_options = {**feature_options, "rectangle_index": str(index)}
         verify_simulation_members(active)
-        if panel:
-            options["epochs"] = 1
-        else:
-            options["epochs"] = math.ceil(active[1]["ratios"]["train"]["total"] / SAMPLES_PER_EPOCH)
+        train_samples = (sum(map(len, simulation_panel["train"].values())) if panel else
+                         active[1]["ratios"]["train"]["total"])
+        options["samples_per_epoch"] = simulation_panel_epoch_size or SAMPLES_PER_EPOCH
+        options["epochs"] = math.ceil(train_samples / options["samples_per_epoch"])
 
     device, amp_dtype = _device_and_amp(options)
     if options["cpu_threads"] is not None:
@@ -1322,7 +1372,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                                 {"tasks": model.label_normalization.statistics,
                                  "training_manifest": normalization_source, "products": options["products"]}),
         "best_validation": {"metric": "weighted_normalized_mse", "weighting": options["validation_weighting"],
-                            "batches_per_product": options["validation_probe_batches_per_product"]},
+                            "batches_per_product": (options["validation_probe_batches_per_product"]
+                                                    if options["growth"]["mode"] == "fixed" else 0)},
         **({"simulation_scope": "mapped_diagnostic_panel" if panel else "full_pool"} if simulation else {}),
     })
     runtime_keys = {"output_dir", "log_interval_steps", "checkpoint_interval_steps"}
@@ -1361,13 +1412,15 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         held_out = None
         historical_panels = {}
         if "growth_validation" in data_by_pool:
-            partitions = loader_partitions(split_history)
-            held_out = make_loaders(data_by_pool["growth_validation"], partitions)[1]
-            provenance["growth_validation"] = held_out.dataset.provenance
             for index, snapshot in enumerate(split_history):
+                if snapshot[1].get("version") == SIMULATION_VERSION:
+                    verify_simulation_members(snapshot, roles=("validation",))
                 key = f"{index}:{snapshot[0]['id']}:{snapshot[0]['sha256']}"
                 panel = make_loaders(data_by_pool["growth_validation"], loader_partitions([snapshot]))[1]
                 historical_panels[key] = panel
+            held_out = (next(iter(historical_panels.values())) if len(historical_panels) == 1 else
+                        make_loaders(data_by_pool["growth_validation"], loader_partitions(split_history))[1])
+            provenance["growth_validation"] = held_out.dataset.provenance
             provenance["growth_validation_stages"] = {
                 key: loader.dataset.provenance for key, loader in historical_panels.items()}
         if resume and provenance != past_data:
@@ -1405,7 +1458,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
 
                 return fit_with_growth(model, encoder, criterion, loaders, replay, held_out, effective, options,
                                        stage, payload if resume else None, teacher, device, amp_dtype,
-                                       output, history, provenance, log, historical_panels=historical_panels)
+                                       output, history, provenance, log, historical_panels=historical_panels,
+                                       stop_after_steps=stop_after_steps)
             best, _ = _fit(model, encoder, criterion, loaders, replay, effective, options, stage,
                            payload if resume else None, teacher, device, amp_dtype, output, history, provenance, log,
                            stop_after_steps=stop_after_steps)

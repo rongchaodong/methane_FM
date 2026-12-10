@@ -293,6 +293,24 @@ def test_simulation_epoch_members_never_repeat_and_resume_uses_saved_order(simul
     assert sorted(traversed) == list(range(len(train)))
 
 
+def test_simulation_growth_probe_keeps_live_epoch_members_and_cursor(simulation_config):
+    snapshot = prepare_manifest(simulation_config, ["TEM", "MeMo"], "pretrain")
+    dataset = data.MoEDatasetAdapter(*loader_partitions([snapshot])[0])
+    sampler = SimulationEpochSampler(dataset, 4, samples_per_epoch=8)
+    sampler.set_epoch(1, 1)
+    loader = torch.utils.data.DataLoader(dataset, batch_sampler=sampler)
+    order, progress = list(sampler), sampler.progress(1)
+
+    first = training._validation_probe(loader, 4, 1, seed=43)
+    second = training._validation_probe(loader, 4, 1, seed=43)
+    assert first.batch_sampler == second.batch_sampler
+    selected = list(chain.from_iterable(first.batch_sampler))
+    assert len(selected) == len(set(selected)) == 12
+    assert {dataset[index]["product"] for index in selected} == set(snapshot[1]["products"])
+    assert list(sampler) == order and sampler.progress(1) == progress
+    dataset.close()
+
+
 def test_covered_simulation_config_requires_published_subset(simulation_config):
     config = {**simulation_config, "simulation_require_nc_coverage": True}
     with pytest.raises(FileNotFoundError, match="Publish the approved NC-covered"):

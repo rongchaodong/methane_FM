@@ -1,0 +1,134 @@
+# Simulation Expert Growth. Run from the repository root with --stage pretrain.
+feature:
+  kind: raw_global_temporal_physics
+  environment_config: encoding/configs/environmental_jepa.yaml
+  environment_nc: /common/users/rd1281/methane_data/environment/global_environment_5km_v1.nc
+  preaggregated_environment: /common/users/rd1281/methane_data/environment
+  checkpoint: /common/users/rd1281/methane_data/environment/task2_global_ae_v1/research/temporal_physics_bs2048/encoder_best.pt
+  point_fallback_dir: /common/users/rd1281/methane_data/environment/task3_global_ae_downstream_v1/fallback
+  pixel_batch_size: 1024
+  # Set rectangle_index to the audited rectangle-index.npz to reuse fixed pixel IDs.
+
+data:
+  simulation_dir: data/methane_data/simulations
+  observations_dir: data/methane_data/observations
+  embedding_mode: online
+  gather_mode: history_and_query_window
+  cache_path: null
+  cache_dtype: float16
+  cache_chunk_rows: 4096
+  cache_export:
+    precision: fp32
+    location_year: true
+    batch_size: 256
+    batch_sizes: {fluxnet: 256, chamber: 128}
+    block_rows: 1024
+    block_rows_by_product: {fluxnet: 256, chamber: 128}
+    num_workers: 4
+    prefetch_factor: 1
+    pin_memory: true
+    source_cache: {netcdf_chunk_cache_mib: 32}
+  split_seed: 42
+  split_manifest_dir: moe/runs/splits-v3
+  simulation_manifest_dir: moe/runs/simulation-nc-covered-v1
+  simulation_require_nc_coverage: true
+  simulation_daily_start: '1979-01-01'
+  observation_split_mode: temporal
+  observation_short_sites: train_only
+  observation_date_range: ['1980-01-01', '2026-01-01']
+  adapters:
+    tem_emission: {input_unit: mg_ch4_m2_day}
+    tem_uptake: {}
+    memo_uptake: {}
+    fluxnet: {input_unit: nmol_ch4_m2_s, period: day, site_classes: [WET]}
+    chamber: {input_unit: mg_ch4_m2_day, period: month, nonpositive_uptake: false}
+
+moe:
+  initial_num_experts: 4
+  expert_hidden_dims: [128, 64]
+  shared_hidden_dims: [128, 64]
+  router_hidden_dims: []
+  activation: gelu
+  normalization: none
+  dropout: 0.0
+  routing_temperature: 1.0
+  signature_guided_routing: true
+  signature_weight: 0.1
+  signature_epsilon: 0.01
+  signature_anchor_count: 32
+  signature_distance_mode: legacy
+
+training:
+  common:
+    device: cuda
+    training_seed: 42
+    batch_size: 512
+    num_workers: 0
+    epochs: 10
+    learning_rate: 0.0003
+    weight_decay: 0.0001
+    optimizer: adamw
+    scheduler: plateau
+    mixed_precision: bf16
+    gradient_clip: 1.0
+    patience: 3
+    min_delta: 0.0
+    loss: mse
+    huber_delta: 1.0
+    task_weights: {emission: 1.0, uptake: 1.0}
+    balance_weight: 0.0
+    min_utilization: 0.05
+    sign_weight: 0.0
+    expert_weight: 0.0
+    physical_response_weight: 0.0
+    calibration_sources: []
+    anchor_count: 32
+    temperature_schedule: {kind: fixed}
+    validation_weighting: sample_equal
+    checkpoint_interval_steps: 10000
+    log_interval_steps: 0
+    gradient_diagnostic_interval_steps: 1000
+    task_gradient_cosine: false
+    distillation_weight: 0.0
+    replay:
+      simulation: {weight: 0.0, sources: [TEM, MeMo]}
+      observation: {weight: 0.0, sources: [FLUXNET, Chamber]}
+    output_dir: moe/runs
+  pretrain:
+    sources: [TEM, MeMo]
+    # The frozen pool size determines the maximum number of epochs.
+    samples_per_epoch: 2000000
+    batch_size: 2048
+    num_workers: 4
+    prefetch_factor: 2
+    pin_memory: true
+    cpu_threads: 2
+    patience: 5
+    checkpoint_interval_steps: 100
+    output_dir: moe/runs/simulation-global-physics-growing-v1
+    max_experts: 8
+    max_growth_evaluations: 4
+    candidate_steps: 12
+    candidate_learning_rate: 0.0001
+    training_probe_batches_per_product: 2
+    growth_validation_probe_batches_per_product: 2
+    growth:
+      mode: evaluate
+      warmup_steps: 977
+      monitoring_interval_steps: 900
+      plateau_window: 3
+      cooldown_steps: 1954
+      min_relative_improvement: 0.005
+      min_samples: 128
+      candidate_fraction: 0.25
+      min_time_periods: 3
+      min_contexts: 3
+      max_environment_dispersion_ratio: 1.25
+      min_signed_residual_consistency: 0.51
+      min_validation_samples: 128
+      min_replay_samples: 128
+      min_effect_size: 0.0001
+      complexity_penalty: 1.0e-8
+      max_historical_degradation: 0.015
+      min_improved_fraction: 0.20
+      min_new_expert_weight: 0.005

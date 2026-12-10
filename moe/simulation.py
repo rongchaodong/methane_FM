@@ -559,11 +559,12 @@ def read_simulation(path, expected=None):
     return ref, manifest
 
 
-def verify_simulation_members(snapshot):
+def verify_simulation_members(snapshot, *, roles=FIT_SPLITS):
     ref, manifest = snapshot
     directory = Path(ref["path"]).parent
     for product in manifest["products"].values():
-        for item in product["splits"].values():
+        for role in roles:
+            item = product["splits"][role]
             with (directory / item["file"]).open("rb") as stream:
                 if file_digest(stream, "sha256").hexdigest() != item["sha256"]:
                     raise ValueError(f"Simulation member content changed: {item['file']}")
@@ -645,6 +646,11 @@ class SimulationEpochSampler(Sampler):
             if self.training:
                 np.random.default_rng(SAMPLING_SEED).shuffle(self.permutation)
         members = self.permutation[epoch * self.samples_per_epoch:(epoch + 1) * self.samples_per_epoch]
+        self.order, self.epoch = self.order_members(members, epoch), epoch
+        self.sequence_sha256 = sha256(self.order.astype("<u4", copy=False).tobytes()).hexdigest()
+
+    def order_members(self, members, epoch):
+        """Group nearby members within bounded blocks without touching sampler state."""
         rng = np.random.default_rng(np.random.SeedSequence([SAMPLING_SEED, epoch, 1]))
         order = members.copy()
         block_size = self.batch_size * self.locality_batches
@@ -667,8 +673,7 @@ class SimulationEpochSampler(Sampler):
             full = len(span) // self.batch_size * self.batch_size
             batches = span[:full].reshape(-1, self.batch_size)
             span[:full] = batches[rng.permutation(len(batches))].reshape(-1)
-        self.order, self.epoch = order, epoch
-        self.sequence_sha256 = sha256(order.astype("<u4", copy=False).tobytes()).hexdigest()
+        return order
 
     @property
     def total_batches(self):
