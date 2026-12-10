@@ -2,6 +2,12 @@
 
 当前工作重点为 Task 4 Global Physics AE 与 MoE Simulation Pretraining。统一特征为 Raw103D 加冻结 Temporal Physics AE32D，观测数据继续作为最终下游评估。
 
+## Task 2 Temporal Physics Contrastive Learning（2026-12-09）
+
+- Global 与 Local 默认关闭。两者按四种 Query 独立使用现有 embedding 和逐日 physics，分别做固定 2P/32N 与动态至多 2P/8N。Local 按原生 0.5° 网格半对角线归一化大圆距离。沿用原采样、GRU、原始 loss 和冻结 Encoder 接口。
+- Research 用包含启用分支的 validation total loss 选型和早停。每个分支按 Query 记录 loss、有效 anchor、实际配对数、平均距离和 cosine。断点检查分支配置，缺少该配置的旧 checkpoint 可按默认关闭恢复。 [消融入口](README.md#temporal-physics-contrastive-learning)
+- 在 `hypno.cs.rutgers.edu` 的 GPU 可见环境激活 `fm`，RTX 5000 Ada 上全仓回归 173 项通过。BF16 真实训练面板的 Global 与 Local 覆盖为 99.74% 和 93.61%。batch 2,048 时，Global 和双分支的 CL forward 分别为 3.98 和 5.52 ms，阶段显存峰值增量为 103.58 和 111.75 MiB。三个实验的完整更新峰值均约 2,886 MiB。 [实测口径](encoding/README.md#temporal-physics-contrastive-learning)
+
 ## Task 4 Simulation 数据与在线 MoE（2026-12-07–08）
 
 - 映射审计复核了 74,426 个矩形，确认 3,292,504 条 Training、6,437 条 Validation 缺少 NC 覆盖。按用户批准排除这些位置后，正式清单有 93,923,628 Training、192,329 Validation，47 轮最多 45,882 次 optimizer 更新。保留了 seed 42 的原有采样结果、原完整清单和排除记录。训练标签统计只取正式 Training。 [正式统计](moe/runs/simulation-nc-covered-v1/statistics.json) · [原覆盖审计](moe/runs/simulation-coverage-performance-v2/audit/coverage.json)

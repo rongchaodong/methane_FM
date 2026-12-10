@@ -1,4 +1,5 @@
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -6,7 +7,8 @@ import pytest
 import torch
 
 from encoding.environment import Environment, physics_for_environment
-from encoding.global_ae import GlobalAutoencoder, MODEL_NAMES, RECON_SIZE, load_frozen_encoder, query_loss
+from encoding.global_ae import GlobalAutoencoder, MODEL_NAMES, RECON_SIZE, error_totals, load_frozen_encoder, query_loss
+from encoding.global_ae_contrastive import ContrastiveObjective, contrastive_config
 from encoding.global_ae_data import (AnnualDataset, CoveragePlan, Inventory, QUERY_DAYS, RESEARCH_CONFIG,
                                      accumulate_moments, fixed_validation, normalization, prepare_normalization,
                                      query_starts, validation_members)
@@ -204,6 +206,8 @@ def test_training_resume_validation_and_full_data_export(environment_file, tmp_p
     interrupted = train("point_physics", config, run_name="resumed", stop_after_steps=1)
     paused = torch.load(interrupted / "last.pt", weights_only=True)
     assert paused["state"]["committed"] == paused["state"]["epoch_offset"] == 3
+    paused["config"].pop("contrastive")
+    torch.save(paused, interrupted / "last.pt")
     train("point_physics", config, run_name="resumed", resume=True)
     one, two = [torch.load(run / "last.pt", weights_only=True) for run in (uninterrupted, interrupted)]
     assert one["state"]["committed"] == two["state"]["committed"] == 14
@@ -227,6 +231,97 @@ def test_training_resume_validation_and_full_data_export(environment_file, tmp_p
     frozen = load_frozen_encoder(run / "encoder_last.pt")
     assert not any(param.requires_grad for param in frozen.parameters())
     assert frozen.encode_temporal_query(raw, 3, 112).shape == (1, 32)
+
+
+def test_disabled_contrastive_preserves_the_original_temporal_update(environment_file):
+    with Environment(environment_file, cache_static=True) as environment:
+        raw = _read_pair(environment, [1999, 2000])
+    prepared = _batch_prepared(raw)
+    config = {**load_config(RESEARCH_CONFIG), "precision": "fp32"}
+    legacy = {key: value for key, value in config.items() if key != "contrastive"}
+    cpu = torch.device("cpu")
+    reference, optimizer = init_model("temporal_physics", legacy, prepared, cpu)
+    current, new_optimizer = init_model("temporal_physics", config, prepared, cpu)
+    inputs = reference.encoder.inputs.normalize(device_batch(raw, cpu))
+    z, predictions = reference(inputs)
+    actual_z, actual_predictions = current(inputs)
+    torch.testing.assert_close(actual_z, z, rtol=0, atol=0)
+    for (expected, _), (actual, _) in zip(predictions, actual_predictions):
+        torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+    sums, counts = (torch.stack(parts) for parts in zip(*(error_totals(*pair) for pair in predictions)))
+    query_loss(sums, counts).backward()
+    optimizer.step()
+    expected_metrics = PassMetrics(reference, cpu, 32)
+    expected_metrics.update(sums, counts, z)
+    metrics = PassMetrics(current, cpu, 32)
+    process_batch(current, raw, metrics, config, cpu, optimizer=new_optimizer)
+    assert metrics.report() == expected_metrics.report()
+    for expected, actual in zip(reference.parameters(), current.parameters()):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_contrastive_validation_resume_and_encoder_export(environment_file, tmp_path):
+    config = _small_config(environment_file, tmp_path)
+    config.update(batch_size=8, samples_per_epoch=17, validation={"mode": "soil_coverage", "count": 17},
+                  checkpoint_every_steps=1,
+                  contrastive={"global": {"enabled": True, "positives": 1, "negatives": 2},
+                               "local": {"enabled": True, "max_negatives": 4}})
+    options = contrastive_config(config["contrastive"])
+    cpu = torch.device("cpu")
+    with Environment(environment_file, cache_static=True) as environment:
+        prepared = prepare_normalization(config, environment)
+        inventory = Inventory(environment, prepared["daily_bits"].numpy().view(np.uint64))
+        members, _ = fixed_validation(config, inventory, create=True)
+        raw = environment.get_sequence(environment.soil_ids[55], "2000-01-01", "2001-01-01")
+        dataset = AnnualDataset(environment, members, config["seed"], physics=True, queries=True)
+        batch = {key: torch.as_tensor(value) for key, value in dataset[np.arange(8)].items()}
+        objective = ContrastiveObjective(options, environment)
+        model, _ = init_model("temporal_physics", config, prepared, cpu)
+        calls = []
+        with model.encoder.gru.register_forward_hook(lambda *_: calls.append(1)):
+            z, pairs = model(model.encoder.inputs.normalize(batch))
+            cl, stats = objective(z, pairs, batch["soil_id"])
+            cl.backward()
+        assert calls == [1] and (stats[..., 1].sum(dim=1) > 0).all()
+        assert torch.isfinite(model.encoder.gru.weight_ih_l0.grad).all()
+        assert model.encoder.gru.weight_ih_l0.grad.abs().sum() > 0
+
+    continuous = train("temporal_physics", config)
+    assert continuous.name == "temporal_physics_global_local_cl"
+    paused = train("temporal_physics", config, run_name="contrastive_resume", stop_after_steps=1)
+    saved = torch.load(paused / "last.pt", weights_only=True)
+    assert saved["state"]["metrics"]["contrastive_batches"] == 1
+    changed = deepcopy(config)
+    changed["contrastive"]["local"]["temperature"] = 0.2
+    with pytest.raises(ValueError, match="same contrastive settings"):
+        train("temporal_physics", changed, run_name=paused.name, resume=True)
+    train("temporal_physics", config, run_name=paused.name, resume=True)
+    one, two = (torch.load(run / "last.pt", weights_only=True) for run in (continuous, paused))
+    torch.testing.assert_close(one["model"], two["model"], rtol=0, atol=0)
+    torch.testing.assert_close(one["optimizer"]["state"], two["optimizer"]["state"], rtol=0, atol=0)
+    for a, b in zip(one["state"]["history"], two["state"]["history"]):
+        for phase in ("training", "validation"):
+            expected, actual = a[phase], b[phase]
+            assert actual["queries"] == expected["queries"]
+            assert actual["contrastive"] == expected["contrastive"]
+            assert actual["total_loss"] == expected["total_loss"]
+            assert actual["total_loss"] == pytest.approx(
+                actual["original_loss"] + sum(spec["weight"] * actual["contrastive"][name]["loss"]
+                                              for name, spec in options.items()))
+            assert actual["contrastive_performance"]["batches"] == 3
+            assert actual["contrastive_performance"]["forward_seconds"] > 0
+        assert b["validation"]["sequences"] == 17
+    assert two["state"]["best_loss"] == min(row["validation"]["total_loss"] for row in two["state"]["history"])
+    frozen = load_frozen_encoder(paused / "encoder_last.pt")
+    model.load_state_dict(two["model"])
+    embedding = frozen.encode_temporal_query(raw, 6, 36)
+    assert embedding.shape == (1, 32)
+    torch.testing.assert_close(embedding, model.encoder.encode_temporal_query(raw, 6, 36), rtol=0, atol=0)
+
+    global_only = deepcopy(config)
+    global_only["contrastive"]["local"]["enabled"] = False
+    assert train("temporal_physics", global_only, stop_after_steps=1).name == "temporal_physics_global_cl"
 
 
 @pytest.mark.skipif(not REAL_NC.is_file(), reason="The published Task 1 NetCDF is unavailable")

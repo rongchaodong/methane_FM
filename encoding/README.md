@@ -142,6 +142,16 @@ python -m encoding.performance cache --checkpoint "$PILOT/last.pt" --sweep-worke
 
 固定验证清单按年份和原生格排列。`soil_coverage` 各年份分别有 1,007,501、1,007,501、1,007,501、1,007,501、1,007,500 条。`era5_coverage` 各年份有 49,145、49,145、49,145、49,145、49,144 条。`full` 每年有 5,037,504 条。配置 `validation.count` 时，从按年份及空间排列的清单分层抽取固定成员。每轮验证完整遍历对应清单。
 
+### Temporal Physics Contrastive Learning
+
+每种 Query 独立在 batch 内配对。两个已标准化的 physics target 分别对各自有效日取均值。Anchor 和候选的两个均值都有效时才能配对。同一候选像元最多使用一次，重复像元年按距离排名保留入选的那条。距离恰好相等时使用 batch 内的固定顺序。
+
+Global 按两个 physics 均值的欧氏距离取最近 2 个和最远 32 个。Local 额外加入大圆距离除以原生 0.5° 网格半对角线的分量，半对角线按网格中心纬度计算为 `27.8 * sqrt(1 + cos(latitude_in_radians)^2)` km。同格有 `C >= 2` 个有效候选时，Local 取最近 `P = min(2, C - 1)` 个和其余候选中最远的 `min(8, C - P)` 个。两种配对均允许跨年份和日期。空间信息取自已有缓存，四种 Query 复用同次 GRU forward。
+
+每个正样本使用共同的一组负样本计算 cosine InfoNCE。先按 anchor 平均正样本，再按 Query 平均有效 anchor，最后对分支内有有效 anchor 的 Query 等权平均。Epoch 指标先按 Query 汇总整个 pass 再计算对应均值。`metrics.jsonl` 中的 `original_loss`、各分支 `contrastive.*.loss` 和加权后的 `total_loss` 同时出现在训练与验证报告中，各 Query 也记录覆盖率、正负样本数、平均距离和 cosine similarity。`contrastive_performance` 记录 CL forward 的耗时、每批平均耗时，以及这一段相对于进入 CL 前的 CUDA allocator 峰值增量。CPU 的显存字段为 `null`。 [消融命令](../README.md#temporal-physics-contrastive-learning)
+
+RTX 5000 Ada 的 BF16 对照复用正式 checkpoint 和已加载的 3 个真实训练 batch（2,048 条/批）及 3 个固定验证 batch（1,024 条/批）。关闭 CL、仅 Global、双分支的完整更新中位耗时分别为 43.30、52.15、55.12 ms，三组完整更新的峰值分配均约 2,886 MiB。Global 和双分支的训练 CL forward 平均分别为 3.98、5.52 ms，阶段峰值比进入 CL 前分别高 103.58、111.75 MiB。训练面板 Global / Local 覆盖为 99.74% / 93.61%，验证面板为 99.93% / 66.32%。
+
 ### RTX 5000 Ada 实测
 
 PyTorch 2.14.1+cu126、CUDA BF16、4 个 reader、预取 2。每次测试从实际训练计划或固定验证清单的八个空间和时间窗口读取 32,768 条年度序列。首次读取前请求逐出 NC 的客户端页缓存，复读重用同一 loader 与工作负载。训练包含 NC 读取、传输、全部 Query 和日期的 forward、适用时的逐日 Physics、backward、latent 统计和 AdamW 更新。下表单位为首次／复读序列每秒，Point 的 micro-batch 固定为 65,536 像元日。

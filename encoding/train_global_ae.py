@@ -15,6 +15,7 @@ import torch
 
 from .global_ae import (INPUT_KEYS, INPUT_VERSION, MODEL_NAMES, RECON_SIZE, VARIABLES,
                         GlobalAutoencoder, error_totals, loss_weights, point_counts, query_loss)
+from .global_ae_contrastive import STAT_COUNT, ContrastiveObjective, contrastive_config, contrastive_summary
 from .global_ae_data import (CoveragePlan, Inventory, QUERY_NAMES, add_data_arguments, annual_loader,
                              check_splits, configured, fixed_validation, open_environment, prepare_path, read_prepared)
 from .training import (_save_checkpoint, TrainingLog, check_run_directory, directory_lock,
@@ -50,9 +51,11 @@ def init_model(name, config, prepared, device):
 
 
 class PassMetrics:
-    def __init__(self, model, device, latent_size, state=None):
+    def __init__(self, model, device, latent_size, state=None, *, contrastive=None):
         self.names = QUERY_NAMES if model.temporal else ("point",)
         self.variables = VARIABLES if model.physics else VARIABLES[:RECON_SIZE]
+        self.contrastive = contrastive
+        self._contrastive_events = []
         shape = (len(self.names), len(self.variables))
         latent_shape = (len(self.names), latent_size)
         self.state = (dict(sums=torch.zeros(shape, dtype=torch.float64, device=device),
@@ -61,6 +64,10 @@ class PassMetrics:
                            gram=torch.zeros((*latent_shape, latent_size), dtype=torch.float64, device=device),
                            vectors=0) if state is None else {
                                key: val.to(device) if isinstance(val, torch.Tensor) else val for key, val in state.items()})
+        if contrastive and state is None:
+            self.state.update(contrastive_sums=torch.zeros((len(contrastive), len(self.names), STAT_COUNT),
+                                                          dtype=torch.float64, device=device),
+                              contrastive_batches=0, contrastive_seconds=0., contrastive_peak_bytes=None)
 
     @torch.no_grad()
     def update(self, sums, counts, z):
@@ -70,6 +77,65 @@ class PassMetrics:
         self.state["vectors"] += z.size(0)
         self.state["latent_sum"].add_(by_query.sum(dim=1))
         self.state["gram"].add_(by_query.transpose(1, 2).bmm(by_query))
+
+    def contrastive_loss(self, objective, z, pairs, soil_ids):
+        if z.is_cuda:
+            stream = torch.cuda.current_stream(z.device)
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            allocated = torch.cuda.memory_allocated(z.device)
+            torch.cuda.reset_peak_memory_stats(z.device)
+            start.record(stream)
+        else:
+            started = perf_counter()
+
+        loss, stats = objective(z, pairs, soil_ids)
+        if z.is_cuda:
+            end.record(stream)
+            self._contrastive_events.append((start, end))
+            extra = torch.cuda.max_memory_allocated(z.device) - allocated
+            self.state["contrastive_peak_bytes"] = max(extra, self.state["contrastive_peak_bytes"] or 0)
+            if len(self._contrastive_events) >= 64:
+                self.collect_contrastive_time()
+        else:
+            self.state["contrastive_seconds"] += perf_counter() - started
+        self.state["contrastive_batches"] += 1
+        self.state["contrastive_sums"].add_(stats)
+        return loss
+
+    def collect_contrastive_time(self):
+        completed = 0
+        for start, end in self._contrastive_events:
+            if not end.query():
+                break
+            self.state["contrastive_seconds"] += start.elapsed_time(end) / 1000
+            completed += 1
+        del self._contrastive_events[:completed]
+
+    def _report_contrastive(self, report):
+        totals = self.state["contrastive_sums"].cpu()
+        self.collect_contrastive_time()
+        queries = report["queries"]
+        vectors = self.state["vectors"]
+        for phase in (report, *queries.values()):
+            phase["original_loss"] = phase["total_loss"]
+            phase["contrastive"] = {}
+        for (name, spec), branch in zip(self.contrastive.items(), totals):
+            query_losses = []
+            for query, values in zip(queries.values(), branch):
+                result = contrastive_summary(values, vectors)
+                query["contrastive"][name] = result
+                query["total_loss"] += spec["weight"] * result["loss"]
+                if result["valid_anchors"]:
+                    query_losses.append(result["loss"])
+            result = contrastive_summary(branch.sum(dim=0), vectors * len(queries))
+            result["loss"] = sum(query_losses) / max(len(query_losses), 1)
+            report["contrastive"][name] = result
+            report["total_loss"] += spec["weight"] * result["loss"]
+        seconds, batches = (self.state[f"contrastive_{key}"] for key in ("seconds", "batches"))
+        report["contrastive_performance"] = {
+            "batches": batches, "forward_seconds": seconds, "forward_ms_per_batch": seconds * 1000 / max(batches, 1),
+            "forward_peak_extra_allocated_bytes": self.state["contrastive_peak_bytes"],
+        }
 
     def report(self):
         sums, counts = (self.state[name].cpu() for name in ("sums", "counts"))
@@ -98,12 +164,15 @@ class PassMetrics:
         recon_populated = active[:, :RECON_SIZE].any(dim=1)
         physics_populated = active[:, RECON_SIZE:].any(dim=1)
         variable_loss = (errors * active).sum(dim=0) / active.sum(dim=0).clamp_min(1)
-        return {"total_loss": float(total_loss[populated].mean()) if populated.any() else 0.,
-                "reconstruction_loss": float(recon_loss[recon_populated].mean()) if recon_populated.any() else 0.,
-                "physics_loss": float(physics_loss[physics_populated].mean()) if physics_populated.any() else None,
-                "variables": {var: {"loss": float(error) if count else None, "valid_elements": int(count)}
-                              for var, error, count in zip(self.variables, variable_loss, counts.sum(dim=0))},
-                "queries": queries}
+        report = {"total_loss": float(total_loss[populated].mean()) if populated.any() else 0.,
+                  "reconstruction_loss": float(recon_loss[recon_populated].mean()) if recon_populated.any() else 0.,
+                  "physics_loss": float(physics_loss[physics_populated].mean()) if physics_populated.any() else None,
+                  "variables": {var: {"loss": float(error) if count else None, "valid_elements": int(count)}
+                                for var, error, count in zip(self.variables, variable_loss, counts.sum(dim=0))},
+                  "queries": queries}
+        if self.contrastive:
+            self._report_contrastive(report)
+        return report
 
 
 def device_batch(raw, device):
@@ -129,7 +198,7 @@ def _point_update(model, batch, metrics, micro_batch, amp, training):
         metrics.update(sums[None], counts[None], z)
 
 
-def process_batch(model, raw, metrics, config, device, *, optimizer=None, transferred=False):
+def process_batch(model, raw, metrics, config, device, *, optimizer=None, transferred=False, contrastive=None):
     """One annual loader batch is one optimizer update, including Point micro-batches."""
     training = optimizer is not None
     if training:
@@ -142,6 +211,10 @@ def process_batch(model, raw, metrics, config, device, *, optimizer=None, transf
             totals = [error_totals(predicted, target) for predicted, target in pairs]
             sums, counts = (torch.stack(parts) for parts in zip(*totals))
             loss = query_loss(sums, counts) if training else None
+        if contrastive is not None:
+            extra = metrics.contrastive_loss(contrastive, z, pairs, raw["soil_id"])
+            if training:
+                loss = loss + extra
         if training:
             loss.backward()
         metrics.update(sums, counts, z)
@@ -218,7 +291,12 @@ def _epoch_budget(config, total):
 
 
 def train(name, config, *, run_name=None, resume=False, stop_after_steps=None):
-    experiment = name if run_name is None else run_name
+    config = {**config, "contrastive": contrastive_config(config.get("contrastive"))}
+    enabled = {branch: spec for branch, spec in config["contrastive"].items() if spec["enabled"]}
+    if enabled and name != "temporal_physics":
+        raise ValueError("Contrastive learning requires temporal_physics")
+    default_name = f"{name}_{'_'.join(enabled)}_cl" if enabled else name
+    experiment = default_name if run_name is None else run_name
     if Path(experiment).name != experiment or experiment in ("", ".", "..", "prepared"):
         raise ValueError("Use a single experiment directory name")
     destination = Path(config["output_root"]) / config["training_mode"] / experiment
@@ -234,13 +312,14 @@ def train(name, config, *, run_name=None, resume=False, stop_after_steps=None):
     try:
         with directory_lock(destination, ".train.lock"), open_environment(config) as environment:
             check_run_directory(destination, last if resume else None)
-            return _train(name, config, environment, destination, last if resume else None, stop_after_steps, lambda: stopped)
+            return _train(name, config, environment, destination, last if resume else None, stop_after_steps,
+                          lambda: stopped, enabled)
     finally:
         for number, handler in zip(signals, previous):
             signal.signal(number, handler)
 
 
-def _train(name, config, environment, destination, resume, stop_after_steps, stopped):
+def _train(name, config, environment, destination, resume, stop_after_steps, stopped, enabled):
     bounds = check_splits(config, environment)
     positive = ("batch_size", "point_micro_batch", "samples_per_epoch", "prefetch_factor", "block_shuffle_size")
     if any(config[key] < 1 for key in positive) or config["checkpoint_every_steps"] < 0:
@@ -275,7 +354,10 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
         saved = torch.load(resume, map_location="cpu", weights_only=True)
         if any(saved[key] != metadata[key] for key in ("version", "name", "data_identity", "normalization_sha256", "validation")):
             raise ValueError("Checkpoint model, input, normalization or validation identity has changed")
-        performance_keys = {"device", "workers", "prefetch_factor", "chunk_cache_mib", "checkpoint_every_steps"}
+        if config["contrastive"] != contrastive_config(saved["config"].get("contrastive")):
+            raise ValueError("Resume requires the same contrastive settings")
+        performance_keys = {"device", "workers", "prefetch_factor", "chunk_cache_mib", "checkpoint_every_steps",
+                            "contrastive"}
         if any(config.get(key) != saved["config"].get(key) for key in set(config) | set(saved["config"]) if key not in performance_keys):
             raise ValueError("Resume requires the same model, optimizer, sampler and stopping settings")
         model.load_state_dict(saved["model"])
@@ -283,6 +365,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
         restore_rng(saved["rng"], device)
         state = saved["state"]
         _write_history(destination, state["history"])
+    contrastive = ContrastiveObjective(enabled, environment) if enabled else None
 
     def save(name="last.pt"):
         _save_checkpoint(destination / name, {**metadata, "state": state, "model": model.state_dict(),
@@ -306,7 +389,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
         epoch_length = min(samples_per_epoch, plan.total - start)
         epoch_offset = state["epoch_offset"]
         steps_at_start = state["history"][-1]["optimizer_steps_total"] if state["history"] else 0
-        metrics = PassMetrics(model, device, config["embedding_dim"], state["metrics"])
+        metrics = PassMetrics(model, device, config["embedding_dim"], state["metrics"], contrastive=enabled)
         model.train()
         if epoch_offset < epoch_length:
             started = perf_counter()
@@ -318,7 +401,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
             for batch in iterator:
                 begin = state["epoch_offset"] - epoch_offset
                 size = len(batch["soil_id"])
-                process_batch(model, batch, metrics, config, device, optimizer=optimizer)
+                process_batch(model, batch, metrics, config, device, optimizer=optimizer, contrastive=contrastive)
                 years = members[begin:begin + size] % inventory.width - bounds[0]
                 counts = np.bincount(years, minlength=plan.width)
                 state["year_counts"] = (np.asarray(state["year_counts"]) + counts).tolist()
@@ -333,6 +416,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
                 if pause or checkpoint_interval and state["optimizer_steps"] % checkpoint_interval == 0:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
+                        metrics.collect_contrastive_time()
                     state["training_seconds"] += perf_counter() - started
                     save()
                     log.summary(f"Checkpoint at epoch {epoch}/{epochs}, step {state['optimizer_steps']:,}, "
@@ -343,6 +427,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
             del iterator, loader
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+                metrics.collect_contrastive_time()
             state["training_seconds"] += perf_counter() - started
             save()
         if stopped():
@@ -364,7 +449,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
         improved = False
         if validation is not None:
             model.eval()
-            metrics = PassMetrics(model, device, config["embedding_dim"])
+            metrics = PassMetrics(model, device, config["embedding_dim"], contrastive=enabled)
             started = perf_counter()
             loader = annual_loader(environment, validation, config, physics=model.physics, queries=model.temporal,
                                    pin_memory=device.type == "cuda", batch_size=config.get("validation_batch_size"))
@@ -372,7 +457,7 @@ def _train(name, config, environment, destination, resume, stop_after_steps, sto
                 for index, batch in enumerate(loader, 1):
                     if stopped():
                         return destination
-                    process_batch(model, batch, metrics, config, device)
+                    process_batch(model, batch, metrics, config, device, contrastive=contrastive)
                     log.progress("validation", epoch, epochs, index, len(loader))
             del loader
             val = metrics.report()
@@ -415,6 +500,8 @@ def main():
     training.add_argument("--run-name")
     training.add_argument("--device")
     training.add_argument("--precision", choices=("bf16", "fp32"))
+    training.add_argument("--contrastive", choices=("off", "global", "global-local"),
+                          help="Override contrastive branch switches for the temporal physics model")
     training.add_argument("--epochs", dest="max_epochs", type=int)
     training.add_argument("--samples-per-epoch", type=int)
     training.add_argument("--point-micro-batch", type=int)
@@ -438,6 +525,11 @@ def main():
         keys = ("device", "precision", "max_epochs", "samples_per_epoch", "point_micro_batch",
                 "validation_batch_size", "checkpoint_every_steps")
         config.update({key: getattr(args, key) for key in keys if getattr(args, key) is not None})
+        if args.contrastive is not None:
+            options = contrastive_config(config.get("contrastive"))
+            options["global"]["enabled"] = args.contrastive != "off"
+            options["local"]["enabled"] = args.contrastive == "global-local"
+            config["contrastive"] = options
         train(args.model, config, run_name=args.run_name, resume=args.resume, stop_after_steps=args.stop_after_steps)
 
 

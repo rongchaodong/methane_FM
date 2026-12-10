@@ -28,3 +28,16 @@ prefetch_factor: 2
 chunk_cache_mib: 32
 block_shuffle_size: 4096
 checkpoint_every_steps: 100
+contrastive:
+  global:
+    enabled: false
+    weight: 0.2
+    temperature: 0.1
+    positives: 2
+    negatives: 32
+  local:
+    enabled: false
+    weight: 0.2
+    temperature: 0.1
+    max_positives: 2
+    max_negatives: 8

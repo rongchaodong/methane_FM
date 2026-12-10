@@ -81,6 +81,8 @@ Point Vanilla、Point Physics、Temporal Vanilla 和 Temporal Physics 共用 Tas
 
 ### 数据检查和归一化
 
+服务器 GPU 基准使用 `hypno.cs.rutgers.edu` 上的 RTX 5000 Ada。CUDA 训练和验收在 GPU 可见的终端中激活 `fm`。默认执行沙箱可能隐藏 GPU 设备。
+
 ```bash
 conda activate fm
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -107,6 +109,22 @@ python -m encoding.train_global_ae train --config "$ae_full" --model temporal_ph
 ```
 
 Full-data 命令同样支持四个 `--model` 值，可用 `--epochs` 指定较小预算。两种模式分别写入 `$ae_root/research` 和 `$ae_root/full_data`。`--output-root` 可在准备和训练时共同覆盖。运行目录默认取模型名，使用 `--run-name` 可保留不同实验。
+
+### Temporal Physics Contrastive Learning
+
+两个 CL 分支默认关闭。以下命令用相同的 batch size 和验证配置运行三组消融，结果写入独立目录。用 `--resume` 恢复时须传入同一组实验参数。也可在 YAML 的 `contrastive.global` 和 `contrastive.local` 下独立配置开关与超参数。
+
+```bash
+for ablation in off global global-local; do
+  python -m encoding.train_global_ae train --config "$ae_research" --model temporal_physics \
+    --contrastive "$ablation" --run-name "temporal_physics_${ablation}_bs2048" \
+    --batch-size 2048 --validation-batch-size 1024
+done
+```
+
+两个分支复用各 Query 的 32D embedding。Global 在跨 0.5° 网格中选 2 个正样本和 32 个负样本，Local 在同格不同像元中按 physics 与大圆距离排名，动态选至多 2 个正样本和 8 个负样本。启用分支的默认 temperature 为 0.1，loss 权重为 0.2。Research 使用包含启用分支的验证总损失选取 `best.pt` 和执行早停。 [采样与指标定义](encoding/README.md#temporal-physics-contrastive-learning)
+
+### 验证规模
 
 以下示例切换至固定的 20,000 条分层 ERA5 验证清单，并设置训练批、验证批、Point micro-batch 和 worker 数量。去掉两条命令中的 `--validation-count` 可使用完整 `era5_coverage`，`--validation-mode full` 选择五年全部成员。
 
