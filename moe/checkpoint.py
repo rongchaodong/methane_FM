@@ -12,6 +12,7 @@ FEATURE_LINEAGE_KEYS = (
     "feature_provider", "feature_definition", "feature_definition_sha256",
     "normalization", "normalization_sha256", "input_dimension", "feature_sha256",
     "preprocessing_version", "weights_sha256", "query_version", "sampling", "drivers", "model_config",
+    "checkpoint_sha256", "pixel_batch_size",
 )
 
 
@@ -19,6 +20,7 @@ def save_checkpoint(path, model, encoder, effective_config, *, stage, criterion=
                     optimizer=None, scheduler=None, scaler=None, progress=None, growth=None, teacher=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    model.refresh_fingerprints()
     payload = {
         "format_version": FORMAT_VERSION,
         "signature_statistics_dtype": "float64",

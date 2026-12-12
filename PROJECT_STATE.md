@@ -1,6 +1,14 @@
 # 项目状态
 
-当前 Task 4 的固定 K=4 Simulation 预训练已完成，下一阶段是 FLUXNET + Chamber 微调。统一特征为 Raw103D 加冻结 Temporal Physics AE32D，观测 Testing 用于最终下游评估。
+Task 4 的固定 K=4 Simulation 预训练及 FLUXNET + Chamber 正式微调均已完成。Simulation best 为第 46 轮，Observation best 为第 18 轮，Observation 在第 23 轮早停。当前特征仍为 Raw103D 加冻结 Temporal Physics AE32D。
+
+## Task 5 独立 Review 修复与 Observation 缓存（2026-12-10）
+
+- Observation 续训校验 epoch 排列和已提交批次。真实 28,267 个成员、batch 512、4 个 persistent workers 下，step 75、100 和 epoch 边界恢复逐条一致。旧版本轮内缺少可信排序记录。新 checkpoint 和分析接口用当前专家重新计算固定 Anchor 响应，正式 best/last 的修正指纹另存。正式 best 的完整 Testing 指标精确复现。
+- Observation Probe 按站点、年月和标签分层。Training 仍为 3,691 条，FLUXNET 覆盖从 6/31 提升到 31/31，标签 P95 从 124.06 提高到 364.43，全量为 372.23。Chamber 覆盖从 299/982 提升到 982/982。Validation 仍为 5,133 条并覆盖全部站点。Simulation Probe 仍按冻结池等概率抽取，训练、验证各 12,288 条，覆盖各产品全部年份，MeMo 的空间代表性受较小样本量限制。
+- Growth 分别以总体和目标任务最优的 Fixed-K 计算配对胜率。候选从 Live step 接续线性温度，Fixed-K Continued 复制 moments，四支使用相同 Candidate LR。每次比较共享当前及历史探针的冻结特征。Environmental AE 的 CL 统计、权重及选模口径沿用正式实验。
+- 正式 Raw103D 缓存覆盖 45,742 个唯一 Query，构建 289 秒，总大小 26.71 MiB。Temporal Physics 与 Point Physics 共用缓存，Raw103D、135D 输入、预测、Loss、梯度及一步更新逐位一致。RTX 5000 Ada 同成员一轮墙钟从 968.14 秒降至 13.76 秒，完整模型与 optimizer 状态逐位一致。 [分阶段基准与修正指纹](moe/README.md#observation-raw103d-缓存与无预训练对照)
+- Without Simulation Pretraining 已配置为随机 K=4，支持只读取正式 Simulation Training 标签尺度或拟合 Observation Training 尺度。标签统计来源与历史阶段分开保存。两轮 CUDA 验收中，从 step 75 和 100 恢复后与连续训练逐位一致，并完成 9,258 条 Testing。全仓 CUDA 回归 178 项通过。 [正式独立对照](moe/README.md#without-simulation-pretraining)
 
 ## Task 4 Observation 微调与 Expert Growth（2026-12-09）
 

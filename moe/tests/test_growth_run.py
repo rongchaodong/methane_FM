@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,9 +9,9 @@ from torch.utils.data import DataLoader, Dataset
 from encoding import QuerySpec
 from moe.checkpoint import load_checkpoint, restore_encoder, restore_model
 from moe.growth import CandidateTrainer, GrowthManager
-from moe.growth_run import _copy_live_optimizer_state, fit_with_growth
+from moe.growth_run import _copy_live_optimizer_state, _paired_improvement, fit_with_growth
 from moe.model import ContinualMethaneMoE, MoELoss
-from moe.training import _optimizer, _settings
+from moe.training import ObservationBatchSampler, _optimizer, _pass_batches, _settings, _verify_observation_sampling
 
 
 class CachedProvider(nn.Module):
@@ -72,6 +73,69 @@ def assert_model_equal(left, right):
             assert torch.equal(left[key], right[key]), key
         else:
             assert left[key] == right[key], key
+
+
+def test_observation_resume_preserves_order_with_persistent_workers():
+    class Members(Dataset):
+        provenance = {"kind": "synthetic", "members": 28267}
+
+        def __len__(self):
+            return self.provenance["members"]
+
+        def __getitem__(self, index):
+            return index
+
+    def loader():
+        members = Members()
+        return DataLoader(members, batch_sampler=ObservationBatchSampler(members, 512, 42),
+                          num_workers=4, persistent_workers=True, generator=torch.Generator())
+
+    uninterrupted = loader()
+    first = torch.cat(list(_pass_batches(uninterrupted, 42)))
+    boundary = {"epoch": 1, "observation_sampling": uninterrupted.batch_sampler.progress(0, 56)}
+    second = torch.cat(list(_pass_batches(uninterrupted, 43)))
+    assert not torch.equal(first, second)
+    torch.testing.assert_close(second.sort().values, torch.arange(len(uninterrupted.dataset)))
+    restarted = loader()
+    _verify_observation_sampling(restarted, boundary, 42)
+    torch.testing.assert_close(torch.cat(list(_pass_batches(restarted, 43))), second)
+    for step in (75, 100):
+        cursor = step - 56
+        restarted = loader()
+        progress = {"epoch": 1, "observation_sampling": uninterrupted.batch_sampler.progress(1, cursor)}
+        _verify_observation_sampling(restarted, progress, 42, cursor)
+        tail = torch.cat(list(_pass_batches(restarted, 43, cursor)))
+        torch.testing.assert_close(torch.cat((second[:cursor * 512], tail)), second)
+        with pytest.raises(ValueError, match="committed Training cursor"):
+            _verify_observation_sampling(restarted, progress, 42, cursor - 1)
+
+
+def test_target_paired_wins_use_target_best_fixed_candidate():
+    class Errors(nn.Module):
+        def __init__(self, squared_errors):
+            super().__init__()
+            self.errors = torch.tensor(squared_errors).sqrt()
+
+        def forward(self, index):
+            return dict.fromkeys(("emission", "uptake"), self.errors[index[:, 0].long()])
+
+    errors = {"router_only": [3.] * 10, "fixed_k": [0., 0., 0., 0., 10.] + [2.] * 5,
+              "fixed_k_continued": [1., 1., 1., 1., 8.] + [1.] * 5,
+              "growing_k": [0.2, 0.2, 0.2, 0.2, 4.] + [0.1] * 5}
+    candidates = {name: SimpleNamespace(model=Errors(values)) for name, values in errors.items()}
+    validation = {name: {"weighted_normalized_mse": sum(values) / 10,
+                         "by_task": {"uptake": {"normalized_mse": sum(values[:5]) / 5}}}
+                  for name, values in errors.items()}
+    batch = {"latent": torch.arange(10).repeat_interleave(32)[:, None], "target": torch.zeros(320),
+             "target_type": torch.tensor([1] * 160 + [0] * 160), "source": ["synthetic"] * 320,
+             "sample_weight": torch.ones(320), "quality_mask": torch.ones(320, dtype=torch.bool)}
+    paired = _paired_improvement(candidates, validation, "uptake", CachedProvider(), MoELoss(),
+                                 [batch], torch.device("cpu"), None)
+    assert paired["overall"]["comparator_id"] == "fixed_k_continued"
+    assert paired["overall"]["win_rate"] == 1.0
+    assert paired["target_task"]["comparator_id"] == "fixed_k"
+    assert paired["target_task"]["samples"] == 160
+    assert paired["target_task"]["win_rate"] == 0.20
 
 
 def test_continued_fixed_candidate_copies_optimizer_moments_independently():

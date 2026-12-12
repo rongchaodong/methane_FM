@@ -18,6 +18,7 @@ from .global_ae import (INPUT_KEYS, INPUT_VERSION, MODEL_NAMES, RECON_SIZE, VARI
 from .global_ae_contrastive import STAT_COUNT, ContrastiveObjective, contrastive_config, contrastive_summary
 from .global_ae_data import (CoveragePlan, Inventory, QUERY_NAMES, add_data_arguments, annual_loader,
                              check_splits, configured, fixed_validation, open_environment, prepare_path, read_prepared)
+from .model import weights_fingerprint
 from .training import (_save_checkpoint, TrainingLog, check_run_directory, directory_lock,
                        restore_rng, rng_state, seed_everything)
 
@@ -224,17 +225,34 @@ def process_batch(model, raw, metrics, config, device, *, optimizer=None, transf
         optimizer.step()
 
 
+def exported_encoder_weights(payload):
+    return {name.removeprefix("encoder."): value for name, value in payload["model"].items()
+            if name.startswith("encoder.") and not name.startswith("encoder.inputs.physics_")}
+
+
+def encoder_source_provenance(payload, checkpoint, weights_hash, checkpoint_hash):
+    config, state = payload["config"], payload.get("state", {})
+    return {"encoder_type": payload["name"], "contrastive": contrastive_config(config.get("contrastive")),
+            "source_checkpoint": str(Path(checkpoint).resolve()), "source_checkpoint_sha256": checkpoint_hash,
+            "weights_sha256": weights_hash, "source_epoch": state.get("epoch"), "best_epoch": state.get("best_epoch"),
+            "batch_size": config.get("batch_size"), "validation_batch_size": config.get("validation_batch_size"),
+            "precision": config.get("precision"), "physics_precision": config.get("physics_precision")}
+
+
 def export_encoder(checkpoint, path):
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    with Path(checkpoint).open("rb") as stream:
+        payload = torch.load(stream, map_location="cpu", weights_only=True)
+        stream.seek(0)
+        checkpoint_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     if payload.get("version") != CHECKPOINT_VERSION:
         raise ValueError("Unsupported global autoencoder checkpoint")
-    weights = {name.removeprefix("encoder."): value for name, value in payload["model"].items()
-               if name.startswith("encoder.") and not name.startswith("encoder.inputs.physics_")}
+    weights = exported_encoder_weights(payload)
     artifact = {"format": INPUT_VERSION, "temporal": payload["name"].startswith("temporal"), "weights": weights,
                 "architecture": {key: payload["config"][key] for key in ARCHITECTURE_KEYS},
                 "statistics": payload["normalization"]["statistics"], "data_identity": payload["data_identity"],
                 "input_definition": payload["input_definition"], "training_mode": payload["config"]["training_mode"],
-                "train_years": payload["config"]["train_years"]}
+                "train_years": payload["config"]["train_years"],
+                "provenance": encoder_source_provenance(payload, checkpoint, weights_fingerprint(weights), checkpoint_hash)}
     path = Path(path)
     if path.resolve() == Path(checkpoint).resolve():
         raise ValueError("Choose a distinct path for the frozen encoder")

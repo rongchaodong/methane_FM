@@ -17,6 +17,14 @@ CANDIDATE_MODES = ("router_only", "fixed_k", "fixed_k_continued", "growing_k")
 FIXED_MODES = CANDIDATE_MODES[:-1]
 
 
+def fixed_comparators(validation, task):
+    overall = {mode: validation[mode].get("weighted_normalized_mse") for mode in FIXED_MODES}
+    target = {mode: validation[mode].get("by_task", {}).get(task, {}).get("normalized_mse") for mode in FIXED_MODES}
+    return tuple(min(scores, key=scores.get) if all(value is not None and math.isfinite(value)
+                                                    for value in scores.values()) else None
+                 for scores in (overall, target))
+
+
 @contextmanager
 def isolated_candidate_rng(device, seed):
     saved = rng_state(device)
@@ -303,9 +311,10 @@ class GrowthManager:
     ):
         reasons = []
         required = (*FIXED_MODES, "growing_k")
-        if any(mode not in candidates or mode not in target_validation or mode not in historical_validation
-               for mode in required) or "live" not in target_validation or "live" not in historical_validation:
-            raise ValueError("Growth comparison requires live and all four adaptation models on both validation pools")
+        if (any(mode not in candidates for mode in required) or
+                any(mode not in target_validation or (historical_validation is not None and mode not in historical_validation)
+                    for mode in ("live", *required))):
+            raise ValueError("Growth comparison requires live and all four adaptation models on every validation pool")
         for mode, candidate in candidates.items():
             if candidate.original is not model or candidate.mode != mode:
                 raise ValueError("Candidate comparison contains a model from a different live checkpoint")
@@ -343,32 +352,29 @@ class GrowthManager:
             if any(training_reports.get(mode, {}).get("skipped_nonfinite_gradients", 0) for mode in required):
                 reasons.append("nonfinite_gradients")
         counts = {target_validation[mode].get("samples") for mode in ("live", *required)}
-        historical_counts = {historical_validation[mode].get("samples") for mode in ("live", *required)}
         if len(counts) != 1 or next(iter(counts)) is None or next(iter(counts)) < self.min_validation_samples:
             reasons.append("target_validation_support")
-        if len(historical_counts) != 1 or next(iter(historical_counts)) is None or next(iter(historical_counts)) < self.min_replay_samples:
-            reasons.append("historical_validation_support")
+        if historical_validation is not None:
+            historical_counts = {historical_validation[mode].get("samples") for mode in ("live", *required)}
+            if len(historical_counts) != 1 or next(iter(historical_counts)) is None or next(iter(historical_counts)) < self.min_replay_samples:
+                reasons.append("historical_validation_support")
         task = proposal.get("task")
+        best_fixed, best_task_fixed = fixed_comparators(target_validation, task)
         if target_validation["growing_k"].get("by_task", {}).get(task, {}).get("samples", 0) < self.min_validation_samples:
             reasons.append("target_task_support")
         scores = {mode: target_validation[mode].get("weighted_normalized_mse") for mode in ("live", *required)}
         if any(value is None or not math.isfinite(value) for value in scores.values()):
             reasons.append("nonfinite_validation")
         else:
-            best_fixed = min(FIXED_MODES, key=lambda mode: scores[mode])
             raw_gain = scores[best_fixed] - scores["growing_k"]
             penalty = (self.complexity_penalty or 0) * candidates["growing_k"].parameter_delta
             evidence.update(best_fixed=best_fixed, raw_gain=raw_gain,
                             complexity_penalty_value=penalty, adjusted_gain=raw_gain - penalty)
-            task_scores = {mode: target_validation[mode].get("by_task", {}).get(task, {}).get("normalized_mse")
-                           for mode in FIXED_MODES}
             target_grow = target_validation["growing_k"].get("by_task", {}).get(task, {}).get("normalized_mse")
-            if target_grow is None or any(value is None or not math.isfinite(value)
-                                          for value in task_scores.values()):
+            if target_grow is None or not math.isfinite(target_grow) or best_task_fixed is None:
                 reasons.append("target_task_metrics_missing")
             else:
-                best_task_fixed = min(task_scores, key=task_scores.get)
-                target_fixed = task_scores[best_task_fixed]
+                target_fixed = target_validation[best_task_fixed]["by_task"][task]["normalized_mse"]
                 evidence["best_target_task_fixed"] = best_task_fixed
                 evidence["target_task_gain"] = target_fixed - target_grow
                 if self.min_effect_size is not None and target_fixed - target_grow <= self.min_effect_size:
@@ -380,26 +386,34 @@ class GrowthManager:
         if paired_improvement is None:
             reasons.append("paired_sample_support_unreported")
         else:
-            paired_count = paired_improvement.get("samples", 0)
-            wins = paired_improvement.get("improved_samples", 0)
+            overall_pairs = paired_improvement.get("overall", paired_improvement)
+            task_pairs = paired_improvement.get("target_task")
+            if "overall" not in paired_improvement and best_fixed == best_task_fixed:
+                task_pairs = paired_improvement.get("by_task", {}).get(task)
+            paired_count = overall_pairs.get("samples", 0)
+            wins = overall_pairs.get("improved_samples", 0)
+            if overall_pairs.get("comparator_id", best_fixed) != best_fixed:
+                reasons.append("paired_comparator_mismatch")
             if paired_count < self.min_validation_samples or wins > paired_count or wins < 0:
                 reasons.append("paired_sample_support")
             elif self.min_improved_fraction is not None and wins / paired_count <= self.min_improved_fraction:
                 reasons.append("improvement_concentrated")
-            task_pairs = paired_improvement.get("by_task", {}).get(task)
             if task_pairs is None:
                 reasons.append("target_task_paired_support_unreported")
             else:
+                if (task_pairs.get("comparator_id", best_task_fixed) != best_task_fixed or
+                        task_pairs.get("task", task) != task):
+                    reasons.append("target_task_paired_comparator_mismatch")
                 task_count = task_pairs.get("samples", 0)
                 task_wins = task_pairs.get("improved_samples", 0)
                 if task_count < self.min_validation_samples or task_wins > task_count or task_wins < 0:
                     reasons.append("target_task_paired_support")
                 elif self.min_improved_fraction is not None and task_wins / task_count <= self.min_improved_fraction:
                     reasons.append("target_task_improvement_concentrated")
-        historical_live = dict(self._group_rows(historical_validation["live"]))
-        historical_grow = dict(self._group_rows(historical_validation["growing_k"]))
+        historical_live = (dict(self._group_rows(historical_validation["live"])) if historical_validation is not None else {})
+        historical_grow = (dict(self._group_rows(historical_validation["growing_k"])) if historical_validation is not None else {})
         degradations = {}
-        if not historical_live:
+        if historical_validation is not None and not historical_live:
             reasons.append("historical_metrics_missing")
         for name, baseline in historical_live.items():
             candidate_row = historical_grow.get(name)

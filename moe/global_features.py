@@ -1,4 +1,4 @@
-"""Online Raw103D and frozen Temporal Physics embeddings for identical queries."""
+"""Raw103D and online frozen global environmental embeddings for identical queries."""
 
 from collections import Counter
 from functools import lru_cache
@@ -25,12 +25,22 @@ from encoding.model import weights_fingerprint
 from encoding.sources import NetCDFDataSource, _axis_indices, build_data_sources
 from encoding.specs import QUERY_VERSION
 
+from .cache import EmbeddingCache
 from .data import TARGET_TYPES
 from .encoder import FrozenFeatureProvider, load_feature_provider as load_existing_provider
 from .rectangular_raw import RectangularRaw
 
 
 GLOBAL_FEATURE = "raw_global_temporal_physics"
+# v1 hashed the whole provider module. These are the published implementations
+# before the Observation cache and additional encoders were added. The temporal
+# computation and the v1 column layout are preserved for their checkpoints.
+LEGACY_PREPROCESSING = {
+    "40350d3a650128079caa05a7542a860462211317786fc732eb94d31df9e445dc": (True, True),
+    "f24e2a380df2d383b80b5371d928c79acb847f98c2807979f4092d793ac469a4": (True, False),
+    "ffb40a16d7202995457eb256331569011d82c2bed7d2246184f93343c61a60eb": (False, True),
+    "d1e94712a22e28b173e1419b5a1ccfaeae55c94bd56667847660622f8c583633": (False, False),
+}
 
 
 def rectangle_index_identity(environment):
@@ -50,17 +60,18 @@ def load_feature_provider(config, encoder_options=None, expected_provenance=None
     if not config or config.get("kind") != GLOBAL_FEATURE:
         return load_existing_provider(config, encoder_options, expected_provenance)
     with torch.random.fork_rng(devices=[]):
-        source = GlobalPhysicsFeatures(config)
+        source = GlobalPhysicsFeatures(config, expected_provenance)
     provider = GlobalPhysicsProvider(source, GLOBAL_FEATURE, source.definition, source.normalization)
-    if expected_provenance is not None and provider.provenance["feature_sha256"] != expected_provenance.get("feature_sha256"):
-        raise ValueError("Global Physics feature identity differs from the checkpoint")
+    if expected_provenance is not None and any(provider.provenance[key] != expected_provenance.get(key)
+                                               for key in ("feature_sha256", "checkpoint_sha256", "pixel_batch_size")):
+        raise ValueError("Global feature or frozen Encoder identity differs from the checkpoint")
     return provider
 
 
 class GlobalPhysicsFeatures(nn.Module):
     recurrent = True
 
-    def __init__(self, config):
+    def __init__(self, config, expected=None):
         super().__init__()
         unknown = config.keys() - {"kind", "environment_config", "environment_nc", "checkpoint",
                                    "point_fallback_dir", "pixel_batch_size", "rectangle_index",
@@ -87,11 +98,12 @@ class GlobalPhysicsFeatures(nn.Module):
         checkpoint = Path(config["checkpoint"]).resolve()
         blob = checkpoint.read_bytes()
         artifact = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-        if (artifact.get("format") != INPUT_VERSION or not artifact["temporal"]
-                or artifact["architecture"]["embedding_dim"] != EMBEDDING_DIM or self.raw.latent_dim != 103):
-            raise ValueError("Expected Raw103D and a 32D Temporal Physics encoder export")
+        if artifact.get("format") != INPUT_VERSION or self.raw.latent_dim != 103:
+            raise ValueError("Expected Raw103D and a frozen Global Environment encoder export")
         self.encoder = load_frozen_encoder(io.BytesIO(blob))
-        self.latent_dim = self.raw.latent_dim + EMBEDDING_DIM
+        self.embedding_dim = artifact["architecture"]["embedding_dim"]
+        self.latent_dim = self.raw.latent_dim + self.embedding_dim
+        self.export_provenance = artifact.get("provenance")
         self.fallback_path = config.get("point_fallback_dir")
         self.rectangle_index = Path(config["rectangle_index"]).resolve() if config.get("rectangle_index") else None
         self.pixel_batch_size = int(config.get("pixel_batch_size", 1024))
@@ -100,9 +112,10 @@ class GlobalPhysicsFeatures(nn.Module):
         if any(artifact["data_identity"][key] != identity[key] for key in ("schema", "build", "spatial", "size")):
             raise ValueError("The frozen checkpoint and Global Environment NC identities differ")
         architecture = artifact["architecture"]
-        self.definition = {"raw": raw_definition, "embedding": "temporal_physics",
-                           "concat": ["raw103d", "embedding32d"], "dtype": "float32",
-                           "temporal": "January 1 causal prefix, query-day mean, then projection",
+        temporal_definition = "January 1 causal prefix, query-day mean, then projection"
+        self.definition = {"raw": raw_definition, "embedding": "temporal" if self.encoder.temporal else "point",
+                           "concat": ["raw103d", f"embedding{self.embedding_dim}d"], "dtype": "float32",
+                           "temporal": temporal_definition if self.encoder.temporal else "Mean of observed query-day encodings",
                            "spatial": "Equal-weight mean of mapped, intersecting and observed 5 km pixels",
                            "point_fallback": "NativePointFallback", "rectangle_without_mapping": "fail"}
         self.normalization = {"raw": self.registry.to_dict(), "embedding": artifact["statistics"]}
@@ -119,13 +132,22 @@ class GlobalPhysicsFeatures(nn.Module):
             with self.rectangle_index.open("rb") as stream:
                 rectangle_sha = file_digest(stream, "sha256").hexdigest()
             digest.update(rectangle_sha.encode())
+        preprocessing_version = digest.hexdigest()
+        legacy = (expected or {}).get("preprocessing_version")
+        if legacy in LEGACY_PREPROCESSING:
+            if (not self.encoder.temporal or self.embedding_dim != EMBEDDING_DIM
+                    or LEGACY_PREPROCESSING[legacy] != (self.aggregate is not None, rectangle_sha is not None)
+                    or rectangle_sha != expected.get("rectangle_index_sha256")):
+                raise ValueError("Global feature configuration differs from the legacy checkpoint")
+            self.definition["embedding"] = "temporal_physics"
+            preprocessing_version = legacy
         drivers = {"native_registry": source_inventory, "environment_nc": identity}
         if self.aggregate is not None:
             drivers["rectangular_environment"] = self.aggregate.products
         self.provenance = {"registry": self.registry.to_dict(), "sampling": self.sampling, "query_version": QUERY_VERSION,
                            "model_config": {"latent_dim": self.latent_dim, "encoder": architecture},
                            "drivers": drivers,
-                           "preprocessing_version": digest.hexdigest(),
+                           "preprocessing_version": preprocessing_version,
                            "weights_sha256": weights_fingerprint(self.encoder.state_dict()),
                            "checkpoint": str(checkpoint), "checkpoint_sha256": sha256(blob).hexdigest(),
                            "pixel_batch_size": self.pixel_batch_size,
@@ -138,24 +160,36 @@ class GlobalPhysicsFeatures(nn.Module):
         if self.aggregate is not None:
             self.provenance["feature_config"]["preaggregated_environment"] = str(self.aggregate.root)
 
-    def make_collator(self, *, profile=False, mode="both", optimize=True):
+    def make_collator(self, *, profile=False, mode="both", optimize=True, raw_rows=None):
         # The collator retains only CPU readers and RawDrivers. The frozen
         # network stays in the training process and is never used by a worker.
         return GlobalPhysicsCollator(self.raw, self.environment_path, self.fallback_path,
                                      self.provenance["drivers"]["environment_nc"], self.pixel_batch_size, profile,
                                      mode=mode, optimize=optimize, rectangle_index=self.rectangle_index,
-                                     aggregate=self.aggregate)
+                                     aggregate=self.aggregate, raw_rows=raw_rows)
+
+    def _sum_point_days(self, sequence, rows, days, mask, owners, sums, counts):
+        observed = _observed(sequence)
+        windows, offsets = torch.nonzero(mask & observed[rows[:, None], days], as_tuple=True)
+        if not len(windows):
+            return
+        seq, day = rows[windows], days[windows, offsets]
+        inputs = {key: sequence[key][seq] if key.startswith("static_") else sequence[key][seq, day]
+                  for key in (*DRIVER_KEYS, "time_valid")}
+        sums.index_add_(0, owners[windows], self.encoder.encode_point(inputs).double())
+        counts.index_add_(0, owners[windows], torch.ones_like(windows))
 
     @torch.no_grad()
     def forward(self, batch):
         if "counts" not in batch:
             return batch["raw"]
         counts = batch["counts"]
-        embedding = torch.zeros((len(counts), EMBEDDING_DIM), device=counts.device)
+        embedding = torch.zeros((len(counts), self.embedding_dim), device=counts.device)
+        encoder = self.encoder
         if "nc" in batch:
             prepared = batch["nc"]
-            encoder = self.encoder
-            sums = embedding.new_zeros((len(prepared["owners"]), EMBEDDING_DIM), dtype=torch.float64)
+            sums = embedding.new_zeros((len(prepared["owners"]), self.embedding_dim), dtype=torch.float64)
+            durations = prepared["duration"] if encoder.temporal else torch.zeros_like(prepared["duration"])
             for micro in prepared["micro"]:
                 start, stop, prefix, width = micro["limits"]
                 soil = prepared["soil"][start:stop]
@@ -169,24 +203,36 @@ class GlobalPhysicsFeatures(nn.Module):
                         sequence[key] = (field[lookup, :prefix] if name == "dynamic"
                                          else field[lookup, None].expand(-1, prefix, -1))
                 sequence["time_valid"] = valid
-                hidden = encoder.hidden(encoder.inputs.normalize(sequence))
                 offset = torch.arange(width, device=counts.device)[None, :]
                 days = (micro["start"][:, None] + offset).clamp_max(prefix - 1)
                 mask = offset < micro["length"][:, None]
-                vectors = encoder.projection(masked_mean(hidden[micro["sequence"][:, None], days], mask))
-                sums.index_add_(0, micro["pixel"], vectors.double() * micro["length"][:, None])
+                if encoder.temporal:
+                    hidden = encoder.hidden(encoder.inputs.normalize(sequence))
+                    vectors = encoder.projection(masked_mean(hidden[micro["sequence"][:, None], days], mask))
+                    sums.index_add_(0, micro["pixel"], vectors.double() * micro["length"][:, None])
+                else:
+                    self._sum_point_days(sequence, micro["sequence"], days, mask, micro["pixel"], sums, durations)
             include = prepared["observed"]
-            pixels = (sums / prepared["duration"][:, None]).masked_fill(~include[:, None], 0.)
+            pixels = (sums / durations[:, None].clamp_min(1)).masked_fill(~include[:, None], 0.)
             totals = embedding.new_zeros(embedding.shape, dtype=torch.float64)
             totals.index_add_(0, prepared["owners"], pixels)
             embedding = (totals / batch["counts"][:, None].clamp_min(1)).float()
         if "point" in batch:
             totals = embedding.new_zeros(embedding.shape, dtype=torch.float64)
+            day_counts = torch.zeros_like(counts)
             for point in batch["point"]:
-                latent = self.encoder.encode_temporal_query(point["raw"], point["starts"], point["ends"])
-                totals.index_add_(0, point["owners"], latent.double() * point["duration"][:, None])
+                if encoder.temporal:
+                    latent = encoder.encode_temporal_query(point["raw"], point["starts"], point["ends"])
+                    totals.index_add_(0, point["owners"], latent.double() * point["duration"][:, None])
+                else:
+                    rows, width = point["raw"]["time_valid"].shape
+                    indices = torch.arange(rows, device=counts.device)
+                    days = torch.arange(width, device=counts.device).expand(rows, -1)
+                    valid = (point["starts"][:, None] <= days) & (days < point["ends"][:, None])
+                    self._sum_point_days(point["raw"], indices, days, valid, point["owners"], totals, day_counts)
             owners = batch["point_owners"]
-            embedding.index_copy_(0, owners, (totals[owners] / batch["point_duration"][:, None]).float())
+            duration = batch["point_duration"] if encoder.temporal else day_counts[owners]
+            embedding.index_copy_(0, owners, (totals[owners] / duration[:, None]).float())
         return torch.cat((batch["raw"], embedding), dim=-1) if "raw" in batch else embedding
 
 
@@ -363,9 +409,10 @@ class BatchWeather(NetCDFDataSource):
 
 class GlobalPhysicsCollator:
     def __init__(self, raw, environment_path, fallback_path, identity, pixel_batch_size, profile, *, mode="both",
-                 optimize=True, rectangle_index=None, aggregate=None):
+                 optimize=True, rectangle_index=None, aggregate=None, raw_rows=None):
         self.raw = raw
         self.aggregate = aggregate
+        self.raw_rows = raw_rows
         self.weather = self.gatherer = None
         self.environment = Environment(environment_path)
         env = self.environment
@@ -567,8 +614,18 @@ class GlobalPhysicsCollator:
             raise ValueError("An indexed batch contains an invalid label")
         env = self.environment
         rectangles = all(not q.is_point for q in queries)
+        cached = None
+        lookup_seconds = 0.
+        raw_queries = queries
+        if self.raw_rows is not None and not rectangles and self.mode != "ae":
+            started = perf_counter()
+            cached = [self.raw_rows.get(key) for key in EmbeddingCache.keys(samples)]
+            missing = [i for i, row in enumerate(cached) if row is None]
+            hits = [i for i, row in enumerate(cached) if row is not None]
+            raw_queries = [queries[i] for i in missing]
+            lookup_seconds = perf_counter() - started
         aggregate = self.aggregate if self.mode != "ae" and rectangles else None
-        native_raw = self.mode != "ae" and aggregate is None
+        native_raw = self.mode != "ae" and aggregate is None and bool(raw_queries)
         if native_raw:
             self._open_native_raw()
         if self.profile:
@@ -581,6 +638,8 @@ class GlobalPhysicsCollator:
         if native_raw and rectangles:
             weather = queries, [self.gatherer.sequence_start(q, None, None) for q in queries]
         shared_weather = self.optimize and self.mode == "both" and weather is not None
+        before_nc = perf_counter()
+        fallback_reads = self.fallback.source_reads if self.fallback is not None else 0
         if self.mode != "raw":
             prepared, reuse = self._embedding_inputs(queries, samples, weather if shared_weather else None)
         after_nc = perf_counter()
@@ -601,13 +660,22 @@ class GlobalPhysicsCollator:
                 reuse["raw_era5_source_fallback_pairs"] = self.weather.missing_pairs
             after_weather = perf_counter()
             try:
-                contexts = self.gatherer.gather_sequences(queries)
+                contexts = self.gatherer.gather_sequences(raw_queries)
             finally:
                 self.weather.batch = None
             after_read = perf_counter()
             prepared["raw"] = self.raw.extract(contexts)
         else:
             after_weather = after_read = after_nc
+        if cached is not None:
+            started = perf_counter()
+            rows = torch.empty((len(samples), self.raw.latent_dim), dtype=torch.float32)
+            if hits:
+                rows[hits] = torch.from_numpy(np.stack([cached[i] for i in hits]))
+            if missing:
+                rows[missing] = prepared["raw"]
+            prepared["raw"] = rows
+            lookup_seconds += perf_counter() - started
         end = perf_counter()
         batch = {key: [sample[key] for sample in samples]
                  for key in ("query", "product", "source", "site_id", "spatial_support", "temporal_support")}
@@ -617,8 +685,11 @@ class GlobalPhysicsCollator:
                      sample_weight=torch.tensor([sample["sample_weight"] for sample in samples], dtype=torch.float32))
         batch["environment"] = prepared
         if self.profile:
-            batch["profile"] = {"environment_read_seconds": after_read - begin, "nc_prepare_seconds": after_nc - begin,
+            batch["profile"] = {"environment_read_seconds": after_read - begin, "nc_prepare_seconds": after_nc - before_nc,
                                 "raw_read_seconds": after_read - after_nc, "raw_extract_seconds": end - after_read,
+                                "raw_cache_seconds": lookup_seconds, "raw_cache_hits": len(hits) if cached is not None else 0,
+                                "fallback_source_reads": (self.fallback.source_reads - fallback_reads
+                                                          if self.fallback is not None else 0),
                                 "raw_weather_prepare_seconds": after_weather - after_nc,
                                 "raw_gather_seconds": after_read - after_weather,
                                 "label_read_seconds": samples[0].get("label_read_seconds", 0.),

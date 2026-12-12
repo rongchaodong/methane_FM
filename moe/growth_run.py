@@ -12,7 +12,7 @@ from encoding.training import TrainingLog, restore_rng, seed_everything, to_devi
 
 from .checkpoint import save_checkpoint
 from .global_features import GLOBAL_FEATURE
-from .growth import CANDIDATE_MODES, CandidateTrainer, GrowthManager, isolated_candidate_rng
+from .growth import CANDIDATE_MODES, CandidateTrainer, GrowthManager, fixed_comparators, isolated_candidate_rng
 from .model import TARGET_TYPES, supervision
 from .simulation import SimulationMembers
 
@@ -67,31 +67,38 @@ def _candidate_batches(loader, digest, max_batches):
 
 
 @torch.no_grad()
-def _paired_improvement(growing, fixed, provider, criterion, loader, device, amp_dtype):
+def _paired_improvement(candidates, validation, task, provider, criterion, loader, device, amp_dtype):
     from .training import _forward, _usable
 
-    growing.eval()
-    fixed.eval()
-    changes = []
-    by_task = {task: {"samples": 0, "improved_samples": 0} for task in TARGET_TYPES}
+    overall, target = fixed_comparators(validation, task)
+    growing = candidates["growing_k"].model.eval()
+    fixed = {name: candidates[name].model.eval() for name in (overall, target) if name is not None}
+    changes = {"overall": [], "target_task": []}
     for raw in loader:
-        if not _usable(raw):
+        if not fixed or not _usable(raw):
             continue
         batch = to_device(raw, device)
         grow_output, _ = _forward(growing, provider, batch, device, amp_dtype)
-        fixed_output, _ = _forward(fixed, provider, batch, device, amp_dtype)
         labels = supervision(batch, device)
         _, types, _, valid = labels
-        improvement = (criterion.normalized_error(fixed_output, batch, labels).square()
-                       - criterion.normalized_error(grow_output, batch, labels).square())
-        for index, task in enumerate(TARGET_TYPES):
-            selected = improvement[valid & types.eq(index)].detach().cpu()
-            by_task[task]["samples"] += len(selected)
-            by_task[task]["improved_samples"] += int((selected > 0).sum())
-            changes.extend(selected.tolist())
-    ordered = sorted(changes)
-    return {"samples": len(ordered), "improved_samples": sum(value > 0 for value in ordered),
-            "median_gain": ordered[len(ordered) // 2] if ordered else None, "by_task": by_task}
+        grow_error = criterion.normalized_error(grow_output, batch, labels).square()
+        gains = {}
+        for name, model in fixed.items():
+            output, _ = _forward(model, provider, batch, device, amp_dtype)
+            gains[name] = criterion.normalized_error(output, batch, labels).square() - grow_error
+        if overall:
+            changes["overall"].extend(gains[overall][valid].cpu().tolist())
+        if target:
+            changes["target_task"].extend(gains[target][valid & types.eq(TARGET_TYPES.index(task))].cpu().tolist())
+    result = {}
+    for scope, comparator in (("overall", overall), ("target_task", target)):
+        values = sorted(changes[scope])
+        wins = sum(value > 0 for value in values)
+        result[scope] = {"comparator_id": comparator, "samples": len(values), "improved_samples": wins,
+                         "win_rate": wins / len(values) if values else None,
+                         "median_gain": values[len(values) // 2] if values else None}
+    result["target_task"]["task"] = task
+    return result
 
 
 def _migrate_optimizer(model, selected, live_optimizer, candidate_optimizer, criterion, options):
@@ -146,7 +153,7 @@ class GrowthEvaluation:
     """Compare the same four candidates at a durable boundary in either fit loop."""
 
     def __init__(self, growth, provider, criterion, loaders, options, device, amp_dtype, *,
-                 historical=None, historical_panels=None):
+                 historical=None, historical_panels=None, protect_history=True):
         from .training import _validation_probe
 
         self.growth, self.provider, self.criterion = growth, provider, criterion
@@ -154,28 +161,40 @@ class GrowthEvaluation:
         self.reuse_features = getattr(provider, "kind", None) == GLOBAL_FEATURE and not options["physical_response_weight"]
 
         def probe(loader, setting, offset):
-            streaming = all(isinstance(segment, SimulationMembers) for segment in loader.dataset.segments)
-            seed = options["training_seed"] + offset if streaming else None
-            return _validation_probe(loader, options["batch_size"], options[setting], seed=seed)
+            simulation = all(isinstance(segment, SimulationMembers) for segment in loader.dataset.segments)
+            observation = not loader.dataset.streaming
+            seed = options["training_seed"] + offset if simulation or observation else None
+            return _validation_probe(loader, options["batch_size"], options[setting], seed=seed, observation=observation)
 
         train, validation = loaders
         self.train = probe(train, "training_probe_batches_per_product", 1)
         self.validation = probe(validation, "growth_validation_probe_batches_per_product", 2)
         self.historical = (probe(historical, "historical_probe_batches_per_product", 3)
-                           if historical is not None else self.validation)
+                           if historical is not None else self.validation if protect_history else None)
         self.historical_panels = {
             name: (self.historical if loader is historical else probe(loader, "historical_probe_batches_per_product", 3))
             for name, loader in (historical_panels or {}).items()
         }
         self.identity = {"train": _probe_identity(self.train), "validation": _probe_identity(self.validation),
-                         "historical": _probe_identity(self.historical),
+                         "historical": _probe_identity(self.historical) if self.historical is not None else None,
                          "historical_stages": {name: _probe_identity(panel)
                                                for name, panel in self.historical_panels.items()}}
-        self.historical_scope = "historical_validation" if historical is not None else "active_validation"
+        if not train.dataset.streaming:
+            self.identity["observation_sampling"] = "site_time_label_v1"
+        self.historical_scope = ("historical_validation" if historical is not None else
+                                 "active_validation" if protect_history else "none")
 
     def restore_progress(self, progress):
-        if progress.setdefault("growth_probes", self.identity) != self.identity:
-            raise ValueError("Growth probe membership changed since the checkpoint was saved")
+        saved = progress.setdefault("growth_probes", self.identity)
+        if saved == self.identity:
+            return
+        if ("observation_sampling" in self.identity and "observation_sampling" not in saved
+                and not progress.get("batch") and "pending_growth" not in progress):
+            progress["growth_probes"] = self.identity
+            self.growth.last_probe_loss = None
+            self.growth.plateau_streak = 0
+            return
+        raise ValueError("Growth probe membership changed since the checkpoint was saved")
 
     def next_step(self, progress):
         if not self.growth.monitor_only and progress.get("growth_evaluations", 0) >= self.options["max_growth_evaluations"]:
@@ -201,7 +220,8 @@ class GrowthEvaluation:
             monitor = growth.monitor(steps, metrics["data_loss"], metrics["samples"], model.num_experts)
             progress.update(last_growth_check_step=steps, epoch_growth_monitor=monitor)
             log.record({"event": "growth_monitor", "stage": stage, "epoch": epoch + 1,
-                        "optimizer_steps": steps, "monitor": monitor, "training_probe": metrics})
+                        "optimizer_steps": steps, "monitor": monitor, "training_probe": metrics,
+                        "training_probe_preparation_seconds": probe_seconds, "seconds": perf_counter() - started})
             if not monitor["triggered"] or prediction is None:
                 return current
             proposal = growth.propose(model, prediction, labels, criterion, step=steps, monitor_event=monitor)
@@ -217,6 +237,7 @@ class GrowthEvaluation:
         if pending is None or not before.exists():
             persist(before, current=current)
         persist(output / "last.pt", current=current)
+        comparison_started = perf_counter()
         selected, candidate_optimizer, record = self.compare(model, optimizer, proposal, train, replay, teacher,
                                                               stage, epoch + 1, birth)
         if selected is not model:
@@ -231,7 +252,8 @@ class GrowthEvaluation:
             current = selected, next_optimizer, next_scheduler
             record.update(before_checkpoint=str(before.resolve()), birth_checkpoint=str(birth.resolve()))
         cost = record["candidate_cost"]
-        cost.update(training_probe_preparation_seconds=probe_seconds, seconds=perf_counter() - started)
+        cost.update(training_probe_preparation_seconds=probe_seconds, comparison_seconds=perf_counter() - comparison_started,
+                    seconds=perf_counter() - started)
         total = progress.setdefault("growth_cost", {"training_samples": 0, "optimizer_steps": 0})
         for key in total:
             total[key] += cost[key]
@@ -247,7 +269,7 @@ class GrowthEvaluation:
         return current
 
     def compare(self, model, optimizer, proposal, train, replay, teacher, stage, epoch, birth):
-        from .training import _optimizer, run_epoch
+        from .training import _optimizer, _set_training_temperature, run_epoch
 
         options, criterion, provider = self.options, self.criterion, self.provider
         device, amp_dtype = self.device, self.amp_dtype
@@ -255,6 +277,8 @@ class GrowthEvaluation:
         modes = CANDIDATE_MODES
         candidates, optimizers, reports = {}, {}, {}
         candidate_options = {**options, "learning_rate": options["candidate_learning_rate"]}
+        live_temperature = float(model.router.temperature)
+        live_lrs = [group["lr"] for group in optimizer.param_groups]
         for mode in modes:
             started = perf_counter()
             digest = sha256()
@@ -264,22 +288,35 @@ class GrowthEvaluation:
                 candidate_optimizer = _optimizer(candidate.model, candidate_criterion, candidate_options)
                 if mode == "fixed_k_continued":
                     _copy_live_optimizer_state(model, optimizer, candidate, candidate_optimizer)
+                signatures_before = candidate.model.signatures.weight.clone()
+                _set_training_temperature(candidate.model, candidate_options, steps)
+                first_temperature = float(candidate.model.router.temperature)
                 metrics = run_epoch(
                     candidate.model, provider, candidate_criterion,
                     _candidate_batches(train, digest, options["candidate_max_batches"] or 2 * options["candidate_steps"]),
                     device, amp_dtype, optimizer=candidate_optimizer, options=candidate_options, replay_loaders=replay,
-                    replay_seed=options["training_seed"] + steps, teacher=teacher, candidate=candidate,
+                    replay_seed=options["training_seed"] + steps, teacher=teacher, candidate=candidate, step_offset=steps,
                     max_steps=options["candidate_steps"], strict_batches=self.train.dataset.streaming,
                 )
+            ids = [entry["expert_id"] for entry in candidate.model.expert_records]
+            changed = (candidate.model.signatures.weight != signatures_before).cpu().tolist()
             reports[mode] = {"optimizer_steps": metrics["optimizer_steps"], "samples": metrics["samples"],
                              "requested_optimizer_steps": options["candidate_steps"],
                              "skipped_nonfinite_gradients": metrics["skipped_nonfinite_gradients"],
                              "seconds": perf_counter() - started, "member_sha256": digest.hexdigest(),
                              "trainable_parameters": candidate.trainable_parameter_count,
                              "total_parameters": candidate.total_parameter_count,
+                             "live_learning_rates": live_lrs, "live_temperature": live_temperature,
+                             "learning_rates": [group["lr"] for group in candidate_optimizer.param_groups],
+                             "first_temperature": first_temperature,
+                             "last_temperature": float(candidate.model.router.temperature),
+                             "validation_temperature": live_temperature,
+                             "signature_update_expert_ids": ids if candidate.index is None else [ids[candidate.index]],
+                             "signature_updated": {task: [name for name, update in zip(ids, mask) if update]
+                                                   for task, mask in zip(TARGET_TYPES, changed)},
                              "optimizer_initialization": ("independent_live_state_copy" if mode == "fixed_k_continued"
                                                           else "fresh")}
-            candidate.model.router.set_temperature(float(model.router.temperature))
+            candidate.model.router.set_temperature(live_temperature)
             candidates[mode], optimizers[mode] = candidate, candidate_optimizer
 
         prepared, evaluated = {}, {}
@@ -299,11 +336,10 @@ class GrowthEvaluation:
             return evaluated[loader]
 
         target = evaluate(self.validation)
-        historical = evaluate(self.historical)
+        historical = evaluate(self.historical) if self.historical is not None else None
         panels = {name: evaluate(loader) for name, loader in self.historical_panels.items()}
-        best_fixed = min(modes[:-1], key=lambda name: target[name]["weighted_normalized_mse"])
-        paired = _paired_improvement(candidates["growing_k"].model, candidates[best_fixed].model,
-                                     provider, criterion, prepared[self.validation], device, amp_dtype)
+        paired = _paired_improvement(candidates, target, proposal["task"], provider, criterion,
+                                     prepared[self.validation], device, amp_dtype)
         selected, decision = self.growth.decide_comparison(
             model, candidates, target, historical, proposal=proposal, training_reports=reports,
             paired_improvement=paired, step=steps, birth_checkpoint=birth, historical_stage_validation=panels,
@@ -330,8 +366,8 @@ def fit_with_growth(
     device, amp_dtype, output, history, provenance, log=None, *, historical_panels=None, stop_after_steps=None,
 ):
     from .training import (_checkpoint_progress, _epoch_summary, _export_metrics, _optimizer, _pass_batches,
-                           _scheduler, _update_early_stopping, _validation_score, AnchorReservoir, EpochMetrics,
-                           run_epoch)
+                           _scheduler, _update_early_stopping, _validation_score, _verify_observation_sampling,
+                           AnchorReservoir, EpochMetrics, ObservationBatchSampler, run_epoch)
 
     output.mkdir(parents=True, exist_ok=True)
     log = log or TrainingLog(output)
@@ -339,7 +375,8 @@ def fit_with_growth(
     growth = GrowthManager(max_experts=options["max_experts"],
                            **{key: value for key, value in options["growth"].items() if key != "mode"})
     evaluation = GrowthEvaluation(growth, provider, criterion, loaders, options, device, amp_dtype,
-                                  historical=historical, historical_panels=historical_panels)
+                                  historical=historical, historical_panels=historical_panels,
+                                  protect_history=config.get("lineage", {}).get("kind") != "observation_from_scratch")
     optimizer = _optimizer(model, criterion, options)
     scheduler = _scheduler(optimizer, options, epochs)
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
@@ -360,8 +397,12 @@ def fit_with_growth(
         growth.load_state_dict(resume["growth"])
         restore_rng(resume["rng"], device)
     progress.update(history=history, data_provenance=provenance)
-    evaluation.restore_progress(progress)
     train, validation = loaders
+    if resume:
+        if progress["train_stats"] is not None and progress["train_stats"]["batches"] != progress["batch"]:
+            raise ValueError("Observation checkpoint Training metrics differ from its committed batch cursor")
+        _verify_observation_sampling(train, progress, options["training_seed"], progress["batch"] or None)
+    evaluation.restore_progress(progress)
 
     def persist(path, *, current=None):
         net, optim, schedule = current or (model, optimizer, scheduler)
@@ -390,6 +431,8 @@ def fit_with_growth(
 
         def save_train_state():
             progress["train_stats"] = stats.state_dict()
+            if isinstance(train.batch_sampler, ObservationBatchSampler):
+                progress["observation_sampling"] = train.batch_sampler.progress(epoch, progress["batch"])
             if anchors is not None:
                 progress["anchor_state"] = (anchors.selected, anchors.generator.get_state())
 
@@ -425,6 +468,8 @@ def fit_with_growth(
             if progress["batch"] == before_batch:
                 break
         train_metrics = stats.result(model.num_experts)
+        if isinstance(train.batch_sampler, ObservationBatchSampler):
+            progress["observation_sampling"] = train.batch_sampler.progress(epoch, progress["batch"])
         if train_metrics["samples"] != len(train.dataset):
             raise RuntimeError("Growth training did not consume the full frozen Training manifest")
         if anchors is not None:

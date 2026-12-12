@@ -273,6 +273,14 @@ FLUXNET、Chamber 的历史划分及观测特征缓存继续用于对照。MoE �
 
 后续 Growing Simulation 使用独立配置和运行目录。固定 Training、Validation 探针用于四候选比较，主训练沿用原无放回采样和每轮完整 Validation。 [Growing Simulation 配置和命令](moe/README.md#growing-simulation-正式配置)
 
+## Task 5 Observation 续训、Raw103D 缓存与独立对照
+
+Observation 默认从 FP32 缓存读取 Raw103D，并在 GPU 上按配置在线计算冻结的 Environmental Embedding。缓存包含 Train、Validation、Testing 的 45,742 个唯一 Query，三组原有 46,754 条监督记录各自保留标签及权重。更换冻结 Encoder 可继续使用同一 Raw103D 缓存。MoE checkpoint 另行校验完整 Feature Provider 和冻结 Encoder。
+
+Observation 续训核对确定的 epoch 排列与已提交批次。Growth Probe 在相同预算内按站点分层，两个配对胜率分别使用整体和目标任务最优的 Fixed-K 对照。新的 MoE checkpoint 按固定 Anchors 刷新专家响应。正式 Observation 的两份修正指纹单独保存。 [复现口径与命令](moe/README.md#observation-raw103d-缓存与无预训练对照)
+
+Without Simulation Pretraining 对照使用随机初始化的 K=4 MoE。推荐用正式 Simulation Training 清单中的归一化统计控制标签尺度，配置和输出目录见启动示例。 [独立对照](moe/README.md#without-simulation-pretraining)
+
 ## Task 6B 时序基线
 
 历史 Task 6B 实验曾按五个产品分别训练。四个固定特征实验只更新 `Input → Linear(32) → GELU → Linear(1)` 的回归头。端到端实验同一步更新空间 Cross Attention、GRU、时间读出和回归头。Encoder 沿用 Task 6A 的逐日原生空间读入、4 个注意力头、单层单向 GRU、独立初始状态和 90 天历史。当前 Query 内的状态读出 64 维向量。1979 年开头沿用已有 ERA5 可见范围。

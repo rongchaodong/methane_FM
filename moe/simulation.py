@@ -544,7 +544,7 @@ def prepare_simulation(config, *, expected=None, batch_size=2048, publish_report
     return ref, manifest
 
 
-def read_simulation(path, expected=None):
+def read_simulation(path, expected=None, *, check_members=True):
     raw = path.read_bytes()
     manifest = json.loads(raw)
     if manifest.get("version") != SIMULATION_VERSION:
@@ -552,10 +552,11 @@ def read_simulation(path, expected=None):
     ref = {"id": SIMULATION_VERSION, "path": str(path.resolve()), "sha256": sha256(raw).hexdigest()}
     if expected and expected != ref:
         raise ValueError(f"Simulation manifest identity changed: {path}")
-    for product in manifest["products"].values():
-        for split in product["splits"].values():
-            if (path.parent / split["file"]).stat().st_size != split["bytes"]:
-                raise ValueError(f"Simulation member file size changed: {split['file']}")
+    if check_members:
+        for product in manifest["products"].values():
+            for split in product["splits"].values():
+                if (path.parent / split["file"]).stat().st_size != split["bytes"]:
+                    raise ValueError(f"Simulation member file size changed: {split['file']}")
     return ref, manifest
 
 

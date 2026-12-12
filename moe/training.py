@@ -16,7 +16,7 @@ from time import perf_counter
 import numpy as np
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 from encoding.training import TrainingLog, check_run_directory, directory_lock, seed_everything, to_device
 
@@ -35,9 +35,11 @@ from .model import (
     supervision,
     task_mask,
 )
+from .observation_raw import build_observation_raw, load_observation_raw
 from .splits import DEFAULT_SPLIT_DIR, audit_summary, loader_partitions, stage_manifests, training_label_statistics
 from .simulation import (SAMPLES_PER_EPOCH, SIMULATION_DIRECTORY, SIMULATION_VERSION, require_rectangular_coverage,
-                         SimulationEpochSampler, prepare_simulation, simulation_audit, verify_simulation_members)
+                         SimulationEpochSampler, prepare_simulation, read_simulation, simulation_audit,
+                         verify_simulation_members)
 
 
 def _device_and_amp(options):
@@ -385,11 +387,55 @@ def _usable(batch):
     return batch is not None and bool(supervision(batch)[-1].any())
 
 
+class ObservationBatchSampler(Sampler):
+    """Shuffle frozen member indices independently of DataLoader worker seeds."""
+
+    def __init__(self, dataset, batch_size, seed):
+        self.size, self.batch_size = len(dataset), batch_size
+        self.total_batches = math.ceil(self.size / batch_size)
+        self.members_sha256 = sha256(json.dumps(dataset.provenance, sort_keys=True).encode()).hexdigest()
+        self.seed = None
+        self.set_progress(seed)
+
+    def set_progress(self, seed, offset=0):
+        if seed != self.seed:
+            order = torch.randperm(self.size, generator=torch.Generator().manual_seed(seed))
+            self.order_sha256 = sha256(order.numpy().astype("<i8", copy=False).tobytes()).hexdigest()
+            self.order, self.seed = order.tolist(), seed
+        if not 0 <= offset <= self.total_batches:
+            raise ValueError("Invalid Observation Training batch cursor")
+        self.offset = offset
+
+    def __len__(self):
+        return self.total_batches - self.offset
+
+    def __iter__(self):
+        for start in range(self.offset * self.batch_size, self.size, self.batch_size):
+            yield self.order[start:start + self.batch_size]
+
+    def progress(self, epoch, committed):
+        return {"version": "observation_randperm_v1", "epoch": epoch, "seed": self.seed,
+                "batch_size": self.batch_size, "committed_batches": committed,
+                "members_sha256": self.members_sha256, "order_sha256": self.order_sha256}
+
+
+def _verify_observation_sampling(loader, progress, seed, active_batches=None):
+    sampler = loader.batch_sampler
+    if not isinstance(sampler, ObservationBatchSampler):
+        return
+    saved = progress.get("observation_sampling")
+    if saved is None and active_batches in (None, 0, sampler.total_batches):
+        return  # An older checkpoint can resume at a completed pass boundary.
+    epoch = progress["epoch"] if active_batches is not None else progress["epoch"] - 1
+    committed = sampler.total_batches if active_batches is None else active_batches
+    sampler.set_progress(seed + epoch, committed)
+    if saved != sampler.progress(epoch, committed):
+        raise ValueError("Observation checkpoint cannot verify its committed Training cursor and epoch order")
+
+
 def _loader_seed(loader, seed):
     if loader.generator is not None:
         loader.generator.manual_seed(seed)
-    if hasattr(loader.batch_sampler, "set_progress"):
-        loader.batch_sampler.set_progress(seed)
 
 
 def _pass_batches(loader, seed, offset=0):
@@ -689,10 +735,48 @@ def _epoch_summary(log, record, epochs):
                     f"early stopping {record['early_stopping']} | growth {record.get('growth_monitor', {})}")
 
 
-def _validation_probe(loader, batch_size, batches_per_product, *, seed=None):
+def _observation_probe_batches(segments, batch_size, batches_per_product, seed):
+    rng = np.random.default_rng(seed)
+    batches, offset = [], 0
+    for segment in segments:
+        if not len(segment):
+            continue
+        sites = defaultdict(list)
+        for index in range(len(segment)):
+            sample = segment[index]
+            sites[sample["site_id"]].append((sample["query"].start_time, sample["target"], offset + index))
+        # The previous probe kept the final short batch whenever at least two batches were selected.
+        selected_batches = min(math.ceil(len(segment) / batch_size), batches_per_product)
+        budget = (len(segment) % batch_size or batch_size) + (selected_batches - 1) * batch_size
+        if selected_batches == 1:
+            budget = min(batch_size, len(segment))
+        groups = list(sites.values())
+        available = np.array([len(rows) - 1 for rows in groups])
+        quotas = np.ones(len(groups), dtype=np.int64)
+        if available.sum():
+            shares = available * (max(budget, len(groups)) - len(groups)) / available.sum()
+            whole = shares.astype(np.int64)
+            quotas += whole
+            remaining = max(budget, len(groups)) - int(quotas.sum())
+            quotas[np.argsort(whole - shares, kind="stable")[:remaining]] += 1
+        members = []
+        for rows, quota in zip(groups, quotas):
+            # Spread each site's draws across calendar periods and rank labels within each month.
+            ordered = sorted(rows, key=lambda row: (row[0].year, row[0].month, row[1], row[0]))
+            edges = np.arange(quota + 1) * len(rows) // quota
+            members.extend(ordered[index][2] for index in rng.integers(edges[:-1], edges[1:]))
+        rng.shuffle(members)
+        batches.extend(members[start:start + batch_size] for start in range(0, len(members), batch_size))
+        offset += len(segment)
+    return batches
+
+
+def _validation_probe(loader, batch_size, batches_per_product, *, seed=None, observation=False):
     if not batches_per_product:
         return None
-    if seed is not None:
+    if observation:
+        batches = _observation_probe_batches(loader.dataset.segments, batch_size, batches_per_product, seed)
+    elif seed is not None:
         # Sample ranks directly from the frozen pool. A probe must never walk
         # or advance the live epoch sampler.
         count = min(len(loader.dataset), batch_size * batches_per_product * len(loader.dataset.segments))
@@ -771,6 +855,13 @@ def _fit(
             sampler.set_epoch(progress["epoch"])
             if sampler.progress(sampler.total_batches) != progress.get("simulation_sampling"):
                 raise ValueError("Simulation checkpoint cursor or ordered epoch membership changed")
+        if isinstance(train.batch_sampler, ObservationBatchSampler):
+            scan_state = progress.get("data_scan", {})
+            if scan_state.get("split") == "train" and scan_state["metrics"]["batches"] != scan_state["batches"]:
+                raise ValueError("Observation checkpoint Training metrics differ from its committed batch cursor")
+            committed = (train.batch_sampler.total_batches if "completed_train_pass" in progress else
+                         scan_state["batches"] if scan_state.get("split") == "train" else None)
+            _verify_observation_sampling(train, progress, options["training_seed"], committed)
     progress.update(history=history, data_provenance=provenance)
     if evaluation is not None:
         evaluation.restore_progress(progress)
@@ -788,12 +879,12 @@ def _fit(
                         scheduler=schedule, scaler=scaler, progress=_checkpoint_progress(progress),
                         teacher=_teacher_state(teacher), growth=growth)
 
-    def consider(metrics):
+    def consider(metrics, epoch):
         score = _validation_score(metrics, options)
         if score is None or not math.isfinite(score):
             raise FloatingPointError("Validation model-selection score is not finite")
         if progress["best_score"] is None or score < progress["best_score"]:
-            progress.update(best_score=score, best_checkpoint=str((output / "best.pt").resolve()))
+            progress.update(best_score=score, best_epoch=epoch, best_checkpoint=str((output / "best.pt").resolve()))
             persist(output / "best.pt")
             return score, True
         return score, False
@@ -840,6 +931,8 @@ def _fit(
                 progress["optimizer_steps"] += 1
             if simulation and training:
                 progress["simulation_sampling"] = sampler.progress(stats.batches)
+            if training and isinstance(sampler, ObservationBatchSampler):
+                progress["observation_sampling"] = sampler.progress(epoch, stats.batches)
             steps = progress["optimizer_steps"]
             validate = updated and validation_interval and steps % validation_interval == 0
             interval = checkpoint_interval and (
@@ -858,7 +951,7 @@ def _fit(
                             "temperature": float(model.router.temperature), "train": stats.result(model.num_experts)})
             if validate:
                 selection_metrics = evaluate_selection(epoch)
-                score, best = consider(selection_metrics)
+                score, best = consider(selection_metrics, epoch + 1)
                 log.record({"stage": stage, "event": "validation_steps", "epoch": epoch + 1,
                             "batch": stats.batches, "optimizer_steps": steps, "score": score, "best_checkpoint": best,
                             "validation": selection_metrics, "temperature": float(model.router.temperature)})
@@ -937,7 +1030,7 @@ def _fit(
         if probe is not None:
             record["validation_probe"] = selection
         history.append(record)
-        consider(selection)
+        consider(selection, epoch + 1)
         persist(output / "last.pt")
         _export_metrics(output, history)
         if simulation:
@@ -949,10 +1042,11 @@ def _fit(
     return progress.get("best_checkpoint"), progress
 
 
-def _stage_loaders(data, partitions, options, encoder, gatherer, *, simulation=False):
+def _stage_loaders(data, partitions, options, encoder, gatherer, *, simulation=False, raw_rows=None, profile=False):
     online_global = getattr(encoder, "kind", None) == GLOBAL_FEATURE
     if simulation or online_global:
-        collator = encoder.make_collator() if online_global else _collator(data, gatherer, encoder.provenance, encoder)
+        collator = (encoder.make_collator(raw_rows=raw_rows, profile=profile) if online_global
+                    else _collator(data, gatherer, encoder.provenance, encoder))
         result = []
         workers = options["num_workers"]
         for index, partition in enumerate(partitions):
@@ -972,13 +1066,19 @@ def _stage_loaders(data, partitions, options, encoder, gatherer, *, simulation=F
             elif dataset.streaming:
                 sampler = ShardBatchSampler(dataset.shard_lengths, size, shuffle=index == 0, seed=seed)
                 result.append(DataLoader(dataset, batch_sampler=sampler, **common))
+            elif index == 0:
+                result.append(DataLoader(dataset, batch_sampler=ObservationBatchSampler(dataset, size, seed), **common))
             else:
-                result.append(DataLoader(dataset, batch_size=size, shuffle=index == 0 and len(dataset) > 0, **common))
+                result.append(DataLoader(dataset, batch_size=size, **common))
         return tuple(result)
-    return build_loaders(data, partitions, batch_size=options.get("batch_size", 16),
-                         num_workers=options.get("num_workers", 0), training_seed=options["training_seed"],
-                         gatherer=gatherer, encoder_metadata=encoder.provenance,
-                         feature_provider=encoder if getattr(encoder, "kind", None) else None)
+    size, seed = options["batch_size"], options["training_seed"]
+    train, validation = build_loaders(data, partitions, batch_size=size, num_workers=options["num_workers"],
+                                      training_seed=seed, gatherer=gatherer, encoder_metadata=encoder.provenance,
+                                      feature_provider=encoder if getattr(encoder, "kind", None) else None)
+    if not train.dataset.streaming:
+        train = DataLoader(train.dataset, batch_sampler=ObservationBatchSampler(train.dataset, size, seed),
+                           collate_fn=train.collate_fn, num_workers=train.num_workers, generator=train.generator)
+    return train, validation
 
 
 STAGE_SOURCES = {"pretrain": ["TEM", "MeMo"], "finetune": ["FLUXNET", "Chamber"],
@@ -1006,7 +1106,7 @@ CONTINUAL_DEFAULTS = {
 DATA_DEFAULTS = {
     "simulation_dir": "data/methane_data/simulations", "observations_dir": "data/methane_data/observations",
     "embedding_mode": "online", "gather_mode": "history", "cache_path": None, "cache_paths": None,
-    "baseline_manifest_dir": None, "cache_dtype": "float32",
+    "baseline_manifest_dir": None, "cache_dtype": "float32", "observation_raw_cache": None,
     "cache_chunk_rows": 4096, "cache_export": {}, "split_seed": 42, "split_manifest_dir": DEFAULT_SPLIT_DIR,
     "simulation_manifest_dir": SIMULATION_DIRECTORY, "simulation_daily_start": "1979-01-01",
     "simulation_spatial_block_degrees": 5,
@@ -1067,7 +1167,8 @@ def _settings(config, stage):
     common = training.get("common", {})
     _check_keys(common, TRAINING_DEFAULTS.keys(), "training.common")
     for name in STAGE_SOURCES:
-        extra = CONTINUAL_DEFAULTS.keys() if name == "continual" else SIMULATION_OPTIONS.keys() if name == "pretrain" else set()
+        extra = {"continual": CONTINUAL_DEFAULTS.keys(), "pretrain": SIMULATION_OPTIONS.keys(),
+                 "finetune": {"label_normalization_manifest"}}[name]
         _check_keys(training.get(name, {}), TRAINING_DEFAULTS.keys() | {"data", "sources"} | extra, f"training.{name}")
 
     overrides = training.get(stage, {})
@@ -1197,6 +1298,8 @@ def _serialize_config(config):
 
 def _without_cache_runtime(data):
     saved = {key: value for key, value in data.items() if key != "cache_export"}
+    if saved.get("observation_raw_cache") is None:
+        saved.pop("observation_raw_cache", None)
     if data.get("embedding_mode") == "cached" and data.get("cache_export", {}).get("precision") == "bf16":
         saved["cache_export"] = {"precision": "bf16"}
     return saved
@@ -1215,6 +1318,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if stage == "finetune" and fitting and not (checkpoint or resume or from_scratch):
         raise ValueError("Finetune requires --checkpoint or --resume. Use --from-scratch for an independent observation experiment")
     encoder_options, model_options, data, options = _settings(config, stage)
+    label_manifest = options.pop("label_normalization_manifest", None)
     simulation = stage == "pretrain"
     feature_options = config.get("feature")
     global_features = bool(feature_options and feature_options.get("kind") == GLOBAL_FEATURE)
@@ -1225,8 +1329,11 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if stop_after_steps is not None and (not fitting or output_dir is None or stop_after_steps < 1
                                          or (simulation and simulation_panel is None)):
         raise ValueError("Step limits require an isolated diagnostic output and bounded Simulation members")
-    if build_cache and (simulation or global_features):
-        raise ValueError("Global Physics and Simulation pretraining use online features")
+    raw_cache = data["observation_raw_cache"]
+    if raw_cache and (not global_features or simulation):
+        raise ValueError("The Raw103D cache is available for global environmental Observation features")
+    if build_cache and (simulation or (global_features and not raw_cache)):
+        raise ValueError("Global features support --build-cache with data.observation_raw_cache on Observation stages")
     if global_features and data["embedding_mode"] != "online":
         raise ValueError("Global Physics features require online mode")
     if simulation and prepare_data:
@@ -1250,6 +1357,10 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     if (stage == "finetune" and checkpoint and payload["stage"] != "pretrain" and not data["observation_cohort"]):
         raise ValueError("Fine-tuning from an observation checkpoint requires a new data.observation_cohort")
     past_settings = payload["effective_config"] if payload else None
+    saved_normalization = past_settings.get("label_normalization") if payload else None
+    statistics_only = saved_normalization and saved_normalization.get("mode") == "simulation_training_statistics_only"
+    if label_manifest and not (from_scratch or (resume and statistics_only)):
+        raise ValueError("A separate Simulation label scale is only available for Observation from-scratch training")
     if payload and not explicit_window:
         data["gather_mode"] = past_settings["data"]["gather_mode"]
     if payload and any(data[key] != past_settings["data"][key] for key in ("gather_mode", "simulation_daily_start")):
@@ -1267,6 +1378,9 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     )
     if prepare_data:
         return audit_summary(active, intersections, options["batch_size"])
+    if build_cache and global_features:
+        return build_observation_raw(raw_cache, feature_options, active[0]["path"],
+                                     batch_size=options["batch_size"], num_workers=options["num_workers"])
     panel = simulation_panel is not None
     if simulation:
         if global_features and not panel:
@@ -1304,21 +1418,32 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         return build_embedding_cache(data, loader_partitions([active], options["products"]),
                                      encoder, device, options["batch_size"])
 
+    label_reference = None
+    if label_manifest or statistics_only:
+        expected = saved_normalization["training_manifest"] if statistics_only else None
+        label_reference = read_simulation(Path(label_manifest or expected["path"]), expected, check_members=False)
     if payload:
         model = restore_model(payload).to(device)
+        if saved_normalization is None:
+            raise ValueError("Prior checkpoint lacks its Training label normalization")
         for key, value in model_options.items():
             if key != "routing_temperature" and _serialize_config(value) != model.config[key]:
                 raise ValueError(f"MoE checkpoint topology or behavior conflicts with moe.{key}")
-        normalization_source = past_settings["label_normalization"]["training_manifest"]
+        normalization_source = saved_normalization["training_manifest"]
         known_refs = [active[0], *(ref for ref, _ in split_history)]
+        if label_reference:
+            known_refs.append(label_reference[0])
+            if training_label_statistics(label_reference) != saved_normalization["tasks"]:
+                raise ValueError("Simulation Training label statistics differ from the checkpoint")
         if (normalization_source not in known_refs
-                or model.label_normalization.statistics != past_settings["label_normalization"]["tasks"]):
+                or model.label_normalization.statistics != saved_normalization["tasks"]):
             raise ValueError("Prior checkpoint label normalization does not match its frozen Training lineage")
     else:
         model_options = {"latent_dim": encoder.latent_dim, **model_options}
-        model = ContinualMethaneMoE(**model_options,
-                                    label_normalization=training_label_statistics(active, options["products"])).to(device)
-        normalization_source = active[0]
+        statistics = (training_label_statistics(label_reference) if label_reference else
+                      training_label_statistics(active, options["products"]))
+        model = ContinualMethaneMoE(**model_options, label_normalization=statistics).to(device)
+        normalization_source = (label_reference or active)[0]
     if model.latent_dim != encoder.latent_dim:
         raise ValueError("MoE and encoder latent dimensions differ")
     if resume and bool(payload["teacher"]) != bool(options["distillation_weight"]):
@@ -1339,9 +1464,14 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     all_data = [data, *data_by_pool.values()]
     gatherer = (encoder.make_gatherer()
                 if not global_features and any(item["embedding_mode"] == "online" for item in all_data) else None)
-    output = Path(output_dir or (Path(resume).parent if resume else
-                                config.get("training", {}).get(stage, {}).get("output_dir",
-                                    Path(options["output_dir"]) / ("finetune_from_scratch" if from_scratch else stage))))
+    configured_output = config.get("training", {}).get(stage, {}).get("output_dir")
+    if configured_output:
+        default_output = Path(configured_output)
+        if from_scratch:
+            default_output = default_output.with_name(default_output.name + "-from-scratch")
+    else:
+        default_output = Path(options["output_dir"]) / ("finetune_from_scratch" if from_scratch else stage)
+    output = Path(output_dir or (Path(resume).parent if resume else default_output))
     if resume:
         lineage = past_settings.get("lineage")
         if not lineage:
@@ -1355,6 +1485,12 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     replay_config = {name: pool | {"data": _without_cache_runtime(
                         {key: data_by_pool[name][key] for key in sorted(CACHE_OPTIONS)})}
                      if name in data_by_pool else pool for name, pool in options["replay"].items()}
+    raw_rows, raw_info = load_observation_raw(raw_cache, feature_options) if raw_cache else (None, None)
+    label_record = saved_normalization if payload else {"tasks": model.label_normalization.statistics,
+                                                        "training_manifest": normalization_source,
+                                                        "products": options["products"]}
+    if label_reference and not payload:
+        label_record.update(mode="simulation_training_statistics_only", products=list(label_reference[1]["products"]))
     effective = _serialize_config({
         "stage": stage,
         "lineage": lineage,
@@ -1368,9 +1504,9 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
                      "enabled_constraints": {key: bool(options[f"{key}_weight"])
                                              for key in ("balance", "sign", "expert", "physical_response")},
                      "calibration_trainable": bool(options["calibration_sources"]) and stage != "continual"},
-        "label_normalization": (past_settings["label_normalization"] if payload else
-                                {"tasks": model.label_normalization.statistics,
-                                 "training_manifest": normalization_source, "products": options["products"]}),
+        "label_normalization": label_record,
+        **({"observation_raw_cache": {key: value for key, value in raw_info.items() if key != "read_seconds"}}
+           if raw_info else {}),
         "best_validation": {"metric": "weighted_normalized_mse", "weighting": options["validation_weighting"],
                             "batches_per_product": (options["validation_probe_batches_per_product"]
                                                     if options["growth"]["mode"] == "fixed" else 0)},
@@ -1383,7 +1519,12 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
         past_data_config = {key: value for key, value in past_settings["data"].items() if key not in RETIRED_SIMULATION_DATA}
         past_data_config.setdefault("simulation_manifest_dir", effective["data"]["simulation_manifest_dir"])
         past_settings = {**past_settings, "data": past_data_config}
-    if resume and (effective | {"training": resume_training}) != (past_settings | {"training": saved_training}):
+    comparable = effective | {"training": resume_training}
+    if resume and raw_info and "observation_raw_cache" not in past_settings:
+        # A verified FP32 cache is interchangeable with the original online extractor.
+        comparable.pop("observation_raw_cache")
+        comparable["data"] = {key: value for key, value in effective["data"].items() if key != "observation_raw_cache"}
+    if resume and comparable != (past_settings | {"training": saved_training}):
         changed = [key for key in effective if key != "training" and effective[key] != past_settings.get(key)]
         changed.extend(f"training.{key}" for key, value in effective["training"].items()
                        if key not in runtime_keys and value != past_settings["training"].get(key))
@@ -1393,7 +1534,7 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     opened = []
 
     def make_loaders(settings, partitions, *, coverage_epoch=False):
-        pair = _stage_loaders(settings, partitions, options, encoder, gatherer, simulation=coverage_epoch)
+        pair = _stage_loaders(settings, partitions, options, encoder, gatherer, simulation=coverage_epoch, raw_rows=raw_rows)
         opened.extend(pair)
         return pair
 
@@ -1445,7 +1586,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
             temporary.write_text(json.dumps(effective, indent=2) + "\n", encoding="utf-8")
             temporary.replace(output / "effective_config.json")
             log.record({"event": "startup", "effective_config": effective, "data_provenance": provenance,
-                        "resume": str(resume) if resume else None})
+                        "resume": str(resume) if resume else None,
+                        **({"observation_raw_cache_read_seconds": raw_info["read_seconds"]} if raw_info else {})})
             log.summary(f"MoE {stage} | {options['epochs']} epochs | {lineage['kind']} | {device} "
                         f"{effective['training']['mixed_precision']} | {output.resolve()}")
             log.summary(f"Model {json.dumps(effective['moe'], sort_keys=True)}")

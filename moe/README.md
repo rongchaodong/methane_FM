@@ -47,7 +47,7 @@ d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^
 ## 训练阶段
 
 1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。TEM 和 MeMo 用原生矩形支持预测通量率。训练按全池不放回的固定 epoch 计划。默认配置用于 monitor-only 对照，独立 Growing 配置启用四候选评估。
-2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。仅观测的独立实验须用 `--from-scratch`，按观测 Training 拟合尺度并标记 `observation_from_scratch`。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
+2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。`--from-scratch` 随机初始化并标记 `observation_from_scratch`，默认按观测 Training 拟合尺度，也可显式读取 Simulation Training 的标签统计。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
 3. **Expert Growth** 在观测阶段经过 optimizer warm-up 后，用固定 Training Probe 的 MSE 监测。多个窗口的相对改善不足时启动评估。候选难例需有足够样本、多个时间段与环境上下文。残差符号和环境离散度提供筛选证据，最近的输入 Signature 确定 Parent。
 
 `growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
@@ -176,7 +176,7 @@ nohup ./run_simulation.sh resume >> log/moe-simulation.log 2>&1 &
 | 配对改善比例 / 新专家平均 Router 权重 | >20% / ≥0.005 | 要求总体和目标任务有足够样本改善，新专家在目标任务上确实获得路由 |
 | 每候选更新 / 学习率 | 16 / 1e-4 | 四个对照使用相同的固定 Training 成员与更新预算 |
 
-Growth 使用独立的固定 Validation Probe 比较候选。继承 Simulation checkpoint 时，历史探针覆盖三个模拟产品。每次比较的四候选共享本次在线编码的探针特征。`before-*.pt` 记录待评估的提议，`birth-*.pt` 记录已接纳的新拓扑。正式续训读取同一目录的 `last.pt`。
+Growth 使用独立的固定 Validation Probe 比较候选。整体和目标任务配对胜率分别以各自 MSE 最小的 Fixed-K 为对照，记录中的 `comparator_id` 标明所用候选。候选从 Live optimizer step 继续温度日程，验证使用 Live 温度。Fixed-K Continued 复制 Live optimizer moments，四支共享配置的 Candidate LR。训练记录包含实际 LR、首末温度和 Signature 更新的专家 ID。继承 Simulation checkpoint 时，历史探针覆盖三个模拟产品。四候选共享本次在线编码的探针特征。`before-*.pt` 记录待评估的提议，`birth-*.pt` 记录已接纳的新拓扑。正式续训读取同一目录的 `last.pt`。
 
 正式清单有 28,267 条 Training、9,229 条 Validation。真实 RTX 5000 Ada 短跑从同一清单抽取 48 条 Training、24 条 Validation，完成两轮完整面板验证和四候选评估。从第 1 步恢复后，第 3 步的模型、optimizer、scheduler 与 RNG 逐位复现。短跑采用较大的 min_delta 和 patience 1 验证早停，Validation 选出的 best 为第 2 轮。 [GPU 验收](runs/growth-gpu-2026-12-09/observation-panel/verification.json)
 
@@ -200,8 +200,57 @@ nohup python -u -m moe.train --config moe/configs/moe.yaml --stage finetune \
 
 ```bash
 python -m moe.evaluate --config moe/configs/moe.yaml --device cuda --batch-size 512 \
-  --checkpoint moe/runs/observation-global-physics-growth-v1/best.pt \
-  > moe/runs/observation-global-physics-growth-v1/testing.json
+  --checkpoint moe/runs/observation-global-physics-growth-v1/best.pt
+```
+
+### Observation Raw103D 缓存与无预训练对照
+
+每个 Observation epoch 使用 `training_seed + epoch` 生成独立的 Training 排列。DataLoader worker 使用自己的 generator，checkpoint 保存成员与排列摘要、轮次及已提交 batch 游标。旧 checkpoint 可在完成轮次后进入新的采样流程。旧版在轮内缺少可核验的排列，精确续训应从可信的边界开始。
+
+Growth 的 Observation Probe 在每个产品内给每个站点分配样本，再按站点可用的成员数分配剩余预算。每站按年月和标签排序后在等份内抽样，固定使用 `training_seed + 1` 和 `training_seed + 2`。正式 Training Probe 保持 3,691 条，Validation Probe 保持 5,133 条。两者分别覆盖 FLUXNET 的全部 31 个站点，以及 Chamber 的 982 个 Training 站点和 379 个 Validation 站点。
+
+在仓库根目录执行缓存命令。该命令直接运行现有 Online RawDrivers，将全部 Point Query 的 FP32 特征写入 `training.finetune.data.observation_raw_cache`。可重复执行以验证并复用已生成的缓存。缓存键包含经纬度、空间宽度及 UTC 起止时间，身份校验涵盖列顺序、归一化、环境源和精度。当前保存 45,742 行，净特征载荷 17.97 MiB，含 SQLite 索引和元数据共 26.71 MiB。
+
+```bash
+conda activate fm
+python -m moe.train --config moe/configs/moe.yaml --stage finetune --build-cache
+```
+
+训练和 Testing 读取同一份 Raw103D。缓存未命中的 Query 使用在线 RawDrivers。将 `observation_raw_cache` 设为 `null` 可全程使用在线 RawDrivers，Testing 也支持 `--online-raw`。Point 和 Temporal 的冻结 Encoder 仍从 5 km NC 或原址 Point Fallback 准备输入，在 GPU 在线生成 embedding。正式配置每次拼接 Raw103D 与 Temporal Physics AE32D。切换冻结 Encoder 可以复用 Raw103D，已有 MoE checkpoint 仍要求匹配原 Encoder 导出及权重。新的 Testing 输出记录模型与 Encoder 的来源、权重身份、epoch、batch size 和精度。
+
+在 RTX 5000 Ada 上，以同一初始权重和成员顺序完成一个 56 更新的真实 epoch，batch 512，4 个 persistent workers。两条路径的最终模型、optimizer、scheduler、RNG 和 Validation 分数逐位一致。缓存构建 289.26 秒，启动时校验源身份并装载缓存约 2.37 秒。
+
+| 实测项目 | 在线 Raw103D | 缓存 Raw103D |
+| --- | ---: | ---: |
+| Training 秒 / 样本每秒 | 903.38 / 31.29 | 5.11 / 5,528.47 |
+| Validation 秒 / 样本每秒 | 61.09 / 151.07 | 2.15 / 4,302.48 |
+| 整轮入口墙钟，含初始化和保存 | 968.14 秒 | 13.76 秒 |
+| AE 输入准备，Training / Validation 的 worker 累计 | 18.07 / 3.75 秒 | 16.99 / 4.18 秒 |
+| AE 在线 GPU 编码，Training / Validation 的 CUDA 计时 | 0.378 / 0.055 秒 | 0.396 / 0.048 秒 |
+
+缓存路径在 Training / Validation 的查键和拷贝分别累计 0.133 / 0.028 秒。两次完整扫描的 Point Fallback 使用已有像元年条目。正式尺寸的额外 Growth 试算中，3,691 条训练探针用时 3.55 秒，四支共 64 次候选更新与验证用时 37.82 秒，后者含 36.65 秒的当前和历史验证特征准备。历史验证中 6,144 条 Simulation 矩形使用预聚合 Raw，并在一次比较内共用编码结果。
+
+新 MoE checkpoint 刷新固定 Anchors 上的专家响应。旧正式 `best.pt` 和 `last.pt` 对应的修正诊断包含 Anchors、mask、归一化响应、物理单位响应及源 checkpoint SHA-256。 [Best 指纹](runs/observation-task5-fingerprints/observation-best-fingerprints.npz) · [Last 指纹](runs/observation-task5-fingerprints/observation-last-fingerprints.npz)
+
+#### Without Simulation Pretraining
+
+这组对照随机初始化 K=4 的 MoE，沿用正式 Observation 的网络结构、划分、seed 42、batch 512、初始 LR `3e-4`、100 轮上限、早停及 Growth 阈值。输入为共享缓存的 FP32 Raw103D 和在线冻结 Temporal Physics AE32D。与原正式实验的流程差异包括确定的独立 epoch 排列、按站点分层的固定 Probe，以及对应修正后的增长对照。
+
+`--label-normalization-manifest` 仅读取清单内由 Simulation Training 计算的两组标签尺度，也可通过 `training.finetune.label_normalization_manifest` 指定。MoE 和 Router 随机初始化，Signature 和 Fingerprint 从空状态开始。该清单只记为标签统计来源，Growth 的历史分区为空，非目标组保护应用于当前 Observation Validation。省略该参数可用 Observation Training 拟合尺度，此时两个任务的相对标准化 Loss 尺度会改变。恢复从 checkpoint 验证原先的归一化来源。
+
+```bash
+conda activate fm
+run_dir=moe/runs/observation-global-physics-from-scratch-sim-scale-v1
+
+python -u -m moe.train --config moe/configs/moe.yaml --stage finetune --from-scratch \
+  --label-normalization-manifest moe/runs/simulation-nc-covered-v1/simulation.json \
+  --output-dir "$run_dir"
+
+python -u -m moe.train --config moe/configs/moe.yaml --stage finetune \
+  --resume "$run_dir/last.pt"
+
+python -m moe.evaluate --config moe/configs/moe.yaml --device cuda --batch-size 512 \
+  --checkpoint "$run_dir/best.pt" > "$run_dir/testing.json"
 ```
 
 ### Growing Simulation 正式配置

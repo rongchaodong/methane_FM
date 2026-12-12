@@ -117,7 +117,8 @@ training:
     sources: [FLUXNET, Chamber]
     source_weights: {FLUXNET: 1.0, Chamber: 1.0}
     # Scope the initial observations before creating the manifest if reserving future data.
-    data: {}
+    data:
+      observation_raw_cache: moe/runs/observation-raw103-fp32-v1
     epochs: 100
     patience: 5
     min_delta: 0.0001

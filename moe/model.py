@@ -316,6 +316,7 @@ class ContinualMethaneMoE(nn.Module):
         """Return task-specific routing and additive contributions in physical units."""
         from .analysis import infer_experts
 
+        self.refresh_fingerprints()
         output = infer_experts(self, latent)
         result = {"expert_ids": list(output["expert_ids"]), "expert_parent_ids": list(output["expert_parent_ids"]),
                   "growth_history": deepcopy(growth_history or [])}
@@ -339,13 +340,17 @@ class ContinualMethaneMoE(nn.Module):
 
     @torch.no_grad()
     def refresh_fingerprints(self):
-        for index, expert in enumerate(self.experts):
-            training = expert.training
-            expert.eval()
-            self.signatures.fingerprint[0, index].copy_(expert(self.signatures.anchors[0])[:, 0])
-            self.signatures.fingerprint[1, index].copy_(expert(self.signatures.anchors[1])[:, 1])
-            expert.train(training)
-        self.signatures.fingerprint.masked_fill_(~self.signatures.anchor_mask[:, None, :], 0)
+        if not self.signatures.anchor_mask.any():
+            self.signatures.fingerprint.zero_()
+            return
+        with torch.autocast(self.signatures.anchors.device.type, enabled=False):
+            for index, expert in enumerate(self.experts):
+                training = expert.training
+                expert.eval()
+                self.signatures.fingerprint[0, index].copy_(expert(self.signatures.anchors[0])[:, 0])
+                self.signatures.fingerprint[1, index].copy_(expert(self.signatures.anchors[1])[:, 1])
+                expert.train(training)
+            self.signatures.fingerprint.masked_fill_(~self.signatures.anchor_mask[:, None, :], 0)
 
     def split_expert(self, parent, expert_id=None, creation_stage="continual"):
         if not 0 <= parent < self.num_experts:

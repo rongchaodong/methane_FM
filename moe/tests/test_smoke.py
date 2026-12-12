@@ -210,6 +210,9 @@ def test_checkpoint_after_growth(tmp_path):
     optimizer.zero_grad()
     criterion(model(latent), batch)["loss"].backward()
     optimizer.step()
+    stale = model.signatures.fingerprint.clone()
+    expected = torch.stack([expert(latent)[:, 0].detach() for expert in model.experts])
+    assert not torch.equal(stale[0, :, :len(latent)], expected)
     growth = {"history": [{"expert_id": "expert_0004", "status": "accepted"}]}
     encoder = encoder_fixture()
     path = tmp_path / "last.pt"
@@ -224,6 +227,10 @@ def test_checkpoint_after_growth(tmp_path):
     assert restored.num_experts == 5 and restored.metadata() == model.metadata()
     assert restored.signatures.anchor_metadata == model.signatures.anchor_metadata
     torch.testing.assert_close(restored.signatures.fingerprint, model.signatures.fingerprint)
+    torch.testing.assert_close(restored.signatures.fingerprint[0, :, :len(latent)], expected)
+    restored.signatures.fingerprint.copy_(stale)
+    report = restored.analyze(latent)
+    torch.testing.assert_close(report["emission"]["response_fingerprint_normalized"][:, :len(latent)], expected)
     torch.testing.assert_close(restored.signatures.variance, model.signatures.variance)
     torch.testing.assert_close(restored(latent), model(latent))
     assert payload["growth"] == growth and payload["progress"]["epoch"] == 1
