@@ -48,8 +48,8 @@ def autocast_dtype(device, precision):
 def infer_experts(model, features, *, precision="fp32", include_signature=True, signature_distances=False):
     """Return [sample, task, expert] tensors and IDs in parameter order.
 
-    Task order is emission, uptake. Physical residuals and contributions are
-    differences in flux units. Only the shared base carries the label offset.
+    Task order is emission, uptake. The legacy residual_* fields hold direct
+    expert predictions when the shared branch is disabled.
     """
     device = next(model.parameters()).device
     features = torch.as_tensor(features, device=device, dtype=torch.float32)
@@ -66,14 +66,20 @@ def infer_experts(model, features, *, precision="fp32", include_signature=True, 
 
     ids = expert_ids(model)
     weights = output["routing"].float()
-    residual = output["expert_outputs"].float()
+    experts = output["expert_outputs"].float()
     base = output["base"].float()
     prediction = torch.stack([output[task].float() for task in TARGET_TYPES], dim=-1)
     normalization = model.label_normalization
     scale = normalization.std[:, None]
-    physical_base = normalization.denormalize(base)
-    physical_residual = residual * scale
-    contribution = (weights * residual) * scale
+    physical_experts = experts * scale
+    if model.shared is None:
+        # Routing sums to one, so each direct predictor carries the label offset.
+        physical_base = torch.zeros_like(base)
+        physical_experts = physical_experts + normalization.mean[:, None]
+        contribution = weights * physical_experts
+    else:
+        physical_base = normalization.denormalize(base)
+        contribution = (weights * experts) * scale
     total = contribution.sum(dim=-1)
     physical_prediction = normalization.denormalize(prediction)
     # Bound both evaluation orders by the magnitudes of the additive terms,
@@ -95,10 +101,10 @@ def infer_experts(model, features, *, precision="fp32", include_signature=True, 
         "routing_entropy": entropy,
         "normalized_entropy": entropy / log(len(ids)) if len(ids) > 1 else torch.zeros_like(entropy),
         "base_normalized": base,
-        "residual_normalized": residual,
+        "residual_normalized": experts,
         "prediction_normalized": prediction,
         "base_physical": physical_base,
-        "residual_physical": physical_residual,
+        "residual_physical": physical_experts,
         "contribution_physical": contribution,
         "total_contribution_physical": total,
         "prediction_physical": physical_prediction,

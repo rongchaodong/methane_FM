@@ -1,5 +1,13 @@
 # 项目状态
 
+## 仅专家的 Observation MoE（2026-12-16）
+
+- [独立配置](moe/configs/observation_experts_only.yaml) 从随机权重训练，去掉共享预测器，专家改为 `135 → 32 → GELU → 2`。可训练参数由 130,058 降为 18,760。旧 checkpoint 默认启用共享分支。与已完成的 [无预训练对照](moe/runs/observation-global-physics-from-scratch-sim-scale-v1/testing.json) 逐字段比较，仅有两项架构设置和输出目录不同。两组均只从 Simulation Training 清单读取标签尺度。
+- RTX 5000 Ada 上第 34 轮最佳，验证归一化 MSE 为 0.204666，第 39 轮早停。[完整测试](moe/runs/observation-global-physics-experts-only-v1/testing.json) 的 FLUXNET R² 从 0.6960 升至 0.7452，Chamber 从 0.3057 降至 0.2823。两项改动合并验证，seed 42。[训练曲线](moe/runs/observation-global-physics-experts-only-v1/loss_curves.png)
+- Growth 为 `evaluate`，71 次监测中 12 次触发平台期，两个任务的难例残差同号率均未达到 60%，无候选进入训练，K 保持 4。最佳模型在 64 个固定锚点上逐一分裂每个专家，CUDA FP32 和 BF16 下归一化预测与父子路由质量的最大误差均为 1.19e-7。
+
+## 已完成的 Simulation 预训练与微调
+
 Task 4 的固定 K=4 Simulation 预训练及 FLUXNET + Chamber 正式微调均已完成。Simulation best 为第 46 轮，Observation best 为第 18 轮，Observation 在第 23 轮早停。当前特征仍为 Raw103D 加冻结 Temporal Physics AE32D。
 
 ## Task 5 独立 Review 修复与 Observation 缓存（2026-12-10）

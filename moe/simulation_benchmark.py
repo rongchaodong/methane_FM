@@ -630,7 +630,7 @@ def smoke(config, output, coverage_dir):
     model = restore_model(final).to(device)
     modules = {name: any(not torch.equal(a, b) for a, b in zip(getattr(baseline, name).parameters(),
                                                               getattr(model, name).parameters()))
-               for name in ("shared", "router", "experts")}
+               for name in ("shared", "router", "experts") if getattr(model, name) is not None}
     assert all(modules.values()) and model.signatures.weight.dtype == torch.float64
     assert float(model.signatures.weight.sum()) > 0
     criterion = _make_criterion(final["effective_config"]["training"], model, device)

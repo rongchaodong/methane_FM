@@ -86,6 +86,28 @@ def test_forward_mask_and_backward():
         assert branch[1][-1].weight.grad.norm() == 0
 
 
+def test_direct_experts_preserve_both_predictions_before_candidate_training():
+    from encoding.training import load_config
+
+    config = load_config("moe/configs/observation_experts_only.yaml")
+    model = ContinualMethaneMoE(latent_dim=135, **config["moe"]).eval()
+    assert model.shared is None and not any(key.startswith("shared.") for key in model.state_dict())
+    assert sum(p.numel() for p in model.parameters()) == 18760
+    latent = torch.randn(32, 135)
+    model.signatures.update(latent, model(latent)["routing"], torch.ones(32, 2))
+    before = model(latent)
+    expected = (before["routing"] * before["expert_outputs"]).sum(-1)
+    candidate = CandidateTrainer(model, parent=2, mode="growing_k")
+    assert candidate.trainable_parameter_count == candidate.parameter_delta == 4690
+    after = candidate.model(latent)
+    for index, task in enumerate(TARGET_TYPES):
+        torch.testing.assert_close(before[task], expected[:, index], rtol=0, atol=0)
+        torch.testing.assert_close(after[task], before[task], rtol=0, atol=1e-6)
+    for k in (2, candidate.index):
+        torch.testing.assert_close(after["routing"][..., k], before["routing"][..., 2] / 2,
+                                   rtol=0, atol=1e-6)
+
+
 @pytest.mark.parametrize("temperature", [0.3, 1.0, 2.3])
 def test_signature_and_function_preserving_split(temperature):
     model = small_model(routing_temperature=temperature, router_hidden_dims=[8], dropout=0.2).eval()
@@ -449,9 +471,10 @@ def test_nonfinite_gradient_skips_optimizer_and_signatures(precision):
                   device, precision, optimizer=optimizer, scaler=scaler)
 
 
+@pytest.mark.parametrize("shared_enabled", [True, False])
 @pytest.mark.parametrize("replay, distill", [(False, False), (True, False), (False, True), (True, True)])
-def test_independent_replay_and_fixed_teacher(replay, distill):
-    model = small_model()
+def test_independent_replay_and_fixed_teacher(replay, distill, shared_enabled):
+    model = small_model(shared_enabled=shared_enabled)
     teacher = _teacher_snapshot(model) if distill else None
     initial_teacher = deepcopy(_teacher_state(teacher))
     latent = torch.randn(4, 128)

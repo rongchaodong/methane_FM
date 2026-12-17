@@ -9,6 +9,8 @@
 
 这里 \(m_k\) 是 split 时保存的 Router log mass；默认初始值为零。通量为正表示向大气释放，为负表示吸收。四个初始残差专家各输出两个有符号分量，两个任务使用独立 Dense Router 和共享 Expert Bank。默认在各任务 Training 标签归一化空间用 MSE 拟合；推理路由只读取可观测输入与训练积累的 Signature，不读取标签、产品 ID 或未来数据。Replay 与蒸馏默认关闭。
 
+以上为默认的 `moe.shared_enabled: true`，也适用于缺少该字段的旧 checkpoint。[仅专家的观测 MoE](#仅专家的观测-moe) 关闭此分支后，专家输出与固定 Anchor 上的响应指纹均为直接预测的归一化通量。
+
 默认温度固定为 1.0。通过 `moe.routing_temperature` 设定初始温度，通过 `training.common.temperature_schedule` 或阶段覆盖配置 `{kind: linear, end: 0.5, steps: 10000}` 开启线性退火。进度按成功的 optimizer updates 计算。默认的 `{kind: fixed}` 维持初始温度。`balance_weight` 可开启低使用率惩罚，默认权重为零。
 
 ## Feature Provider 与 Query
@@ -29,7 +31,7 @@
 d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^2_{k,q,d}+\epsilon}.
 \]
 
-`signature_distance_mode: legacy` 为默认兼容模式。`group_balanced` 先分别计算 Dynamic（0–29）、Continuous Static（30–36）、Categorical Static（37–89）、Annual（90–93）、Query Metadata（94–102）组内逐维平均，再对五组等权平均；其他维度用 `signature_groups` 明确指定不重叠且覆盖全部列的 `[start, stop)` 区间。类别组有 53 维不等于其物理重要性更高。尚无统计量时距离为零，保留可学习路由。累计权重、均值和 M2 在 FP64 中合并及保存，距离在 FP64 计算后转换为路由精度。拆分时平分累计权重与 M2，方差不变。Response Fingerprint 是专家在任务固定训练 anchor 上的残差序列，统计和 anchor 均随 checkpoint 保存。
+`signature_distance_mode: legacy` 为默认兼容模式。`group_balanced` 先分别计算 Dynamic（0–29）、Continuous Static（30–36）、Categorical Static（37–89）、Annual（90–93）、Query Metadata（94–102）组内逐维平均，再对五组等权平均；其他维度用 `signature_groups` 明确指定不重叠且覆盖全部列的 `[start, stop)` 区间。类别组有 53 维不等于其物理重要性更高。尚无统计量时距离为零，保留可学习路由。累计权重、均值和 M2 在 FP64 中合并及保存，距离在 FP64 计算后转换为路由精度。拆分时平分累计权重与 M2，方差不变。Response Fingerprint 是专家在任务固定训练 anchor 上的归一化输出序列，统计和 anchor 均随 checkpoint 保存。
 
 ## 归一化、Loss 与验证
 
@@ -50,7 +52,7 @@ d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^
 2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。`--from-scratch` 随机初始化并标记 `observation_from_scratch`，默认按观测 Training 拟合尺度，也可显式读取 Simulation Training 的标签统计。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
 3. **Expert Growth** 在观测阶段经过 optimizer warm-up 后，用固定 Training Probe 的 MSE 监测。多个窗口的相对改善不足时启动评估。候选难例需有足够样本、多个时间段与环境上下文。残差符号和环境离散度提供筛选证据，最近的输入 Signature 确定 Parent。
 
-`growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
+`growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和启用的 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
 
 接纳需要目标任务相对所有 Fixed-K 对照达到预设最小效应量、配对样本支持、复杂度惩罚后仍占优，且已有任务、各产品及每个可用历史 manifest 的 Validation 退化不超阈值。非有限梯度或新专家无使用率则拒绝。历史阶段各自使用固定 Validation 面板，分别保存任务、产品和来源指标。候选训练只用 Training，Testing 只在选型后通过独立评估入口读取。拒绝保留 Live 模型、optimizer、Signature 和 RNG。接纳迁移旧参数与新分支 optimizer state，并保存持久 Expert ID、父子关系、证据、Cooldown 和监测状态。`max_experts`、`max_growth_evaluations` 和 `candidate_max_batches` 限制成本。观测和 Growing Simulation 的初始阈值列于下文，可用正式训练的候选记录评估其有效性。
 
@@ -253,6 +255,23 @@ python -m moe.evaluate --config moe/configs/moe.yaml --device cuda --batch-size 
   --checkpoint "$run_dir/best.pt" > "$run_dir/testing.json"
 ```
 
+#### 仅专家的观测 MoE
+
+[独立配置](configs/observation_experts_only.yaml) 使用 `shared_enabled: false` 和 `expert_hidden_dims: [32]`。每个专家用 `Linear(135, 32) → GELU → Linear(32, 2)` 输出 Emission 和 Uptake。预测为 `Σ_k π_qk e_qk`。K=4 时专家共 17,672 个参数，两个任务的 Router 共 1,088 个参数。没有共享预测器参数，配置中的 `shared_hidden_dims` 不生效。
+
+训练从随机权重开始。配置中的 `label_normalization_manifest` 只提供对照组使用的标签尺度。Growth 使用 `evaluate`，每次比较四个候选，每个候选更新 16 步。分裂时复制的专家输出与父专家相同，两者各获得原路由概率的一半。
+
+```bash
+conda activate fm
+cfg=moe/configs/observation_experts_only.yaml
+out=moe/runs/observation-global-physics-experts-only-v1
+python -u -m moe.train --config "$cfg" --stage finetune --from-scratch --output-dir "$out"
+python -m moe.evaluate --config "$cfg" --device cuda --batch-size 512 \
+  --checkpoint "$out/best.pt" > "$out/testing.json"
+```
+
+本次 seed 42 的最佳轮为 34，第 39 轮早停。[完整测试](runs/observation-global-physics-experts-only-v1/testing.json) 的 FLUXNET 和 Chamber R² 分别为 0.7452 和 0.2823。[Growth 记录](runs/observation-global-physics-experts-only-v1/growth_history.json) 中 12 次平台期触发都未通过难例残差同号率门槛，最终 K=4。[训练与验证曲线](runs/observation-global-physics-experts-only-v1/loss_curves.png) 使用逐轮 `data_loss` 及分任务 `normalized_loss`。
+
 ### Growing Simulation 正式配置
 
 独立的 `moe_simulation_growth.yaml` 使用现有 93,923,628 条 Training、192,329 条固定 Validation、135D 在线特征和标签尺度。主训练保持每轮 200 万条、batch 2048、seed 42 的无放回计划。Growth 检查发生在每轮 Training 完成后。接纳后的模型参加当轮的完整 Validation，由该结果驱动早停、scheduler 和 best checkpoint。
@@ -368,7 +387,7 @@ python -m moe.train --config <observation-feature-config> --stage finetune --bui
 
 `metrics.json` 与 `metrics.csv` 保存完整 epoch 和增长记录。用 `moe.checkpoint.load_checkpoint` 与 `restore_model` 恢复拓扑，`restore_encoder` 核对冻结 Provider。专家的 ID、父 ID、出生 checkpoint 和增长结果见 `model.expert_records` 与 checkpoint 的 `growth`。固定 anchors、统计和 fingerprints 来自 `model.signatures`。
 
-Task 4 可调用 `model.analyze(features, growth_history=(checkpoint.get("growth") or {}).get("history", []))`，分别返回 Emission/Uptake 的 dominant expert ID、routing weights、entropy、每专家物理单位 residual 与实际加权贡献、shared base、最终预测、FP64 Signature、固定 reference anchors、归一化和物理单位 Response Fingerprint。反归一化时均值只加在 shared base，贡献之和等于最终预测。
+Task 4 可调用 `model.analyze(features, growth_history=(checkpoint.get("growth") or {}).get("history", []))`，分别返回 Emission/Uptake 的 dominant expert ID、routing weights、entropy、各专家的物理输出与实际加权贡献、shared base、最终预测、FP64 Signature、固定 reference anchors、归一化和物理单位 Response Fingerprint。共享分支关闭时，梯度日志中的 `shared_supervised_grad_norm_*` 只统计专家内由两任务共用的隐藏层。
 
 ### 历史 JEPA 短跑与性能
 
@@ -416,7 +435,7 @@ exit "$test_status"
 
 `python -m moe.analysis` 从恢复后的 MoE checkpoint 做只读分析。使用 checkpoint 的特征定义、归一化、标签单位和 Expert ID。Raw 特征列来自已有 Registry 和 Feature Definition。冻结 Encoder 从 checkpoint 内的权重恢复，在线提取前校验当前数据和预处理身份。已有特征矩阵也可直接用于推理。所有输出命令都要求新的分析目录，训练产物和输入缓存可按只读方式复用。
 
-两个 Router 按 Emission、Uptake 的顺序分别输出。任务 `q` 的归一化预测为 `b_q + Σ_k π_qk r_qk`。物理单位下的 base、单专家贡献和最终预测定义如下。
+两个 Router 按 Emission、Uptake 的顺序分别输出。启用共享预测器时，任务 `q` 的归一化预测为 `b_q + Σ_k π_qk r_qk`。物理单位下的 base、单专家贡献和最终预测定义如下。
 
 \[
 B_q=\mu_q+\sigma_q b_q,\qquad
@@ -424,7 +443,9 @@ C_{qk}=\sigma_q\pi_{qk}r_{qk},\qquad
 \hat Y_q=B_q+\sum_k C_{qk}.
 \]
 
-标签均值只进入共享 base。分析接口逐批检查上式与模型单独反归一化的结果一致。`moe.analysis.infer_experts(model, X)` 返回两个任务的归一化与物理单位张量、持久 ID 和父 ID、权重、主导专家、原始及归一化熵和 checkpoint Signature。`model.analyze` 保留按任务组织的接口。权重、残差和贡献以 `[sample, task, expert]` 排列，base、峰值专家、熵和预测以 `[sample, task]` 排列。物理通量统一为 mg CH₄ m⁻² d⁻¹。
+关闭共享预测器时，base 为零，每个专家的物理贡献为 `π_qk (μ_q + σ_q e_qk)`，各专家贡献之和等于最终通量。此时 `model.analyze` 以 `expert_output` 返回单专家物理通量，`infer_experts` 及导出的 `residual_normalized` 和 `residual_physical` 字段为兼容旧格式保留，值分别为归一化和物理单位的直接预测。
+
+分析接口逐批检查贡献加和与模型单独反归一化的结果一致。`moe.analysis.infer_experts(model, X)` 返回两个任务的归一化与物理单位张量、持久 ID 和父 ID、权重、主导专家、原始及归一化熵和 checkpoint Signature。`model.analyze` 保留按任务组织的接口。权重、专家输出和贡献以 `[sample, task, expert]` 排列，base、峰值专家、熵和预测以 `[sample, task]` 排列。物理通量统一为 mg CH₄ m⁻² d⁻¹。
 
 ### 命令
 
@@ -458,9 +479,9 @@ python -m moe.analysis infer --checkpoint "$ckpt" --features "$example/anchors/f
 - NetCDF 保存 UTC 时间边界、坐标、空间支持、缺测 mask、`expert_code` 与持久 `expert` ID 的映射、父 ID、固定配色和逐窗输出。只有静态驱动齐全且该窗口每天所有逐日驱动都有效时才纳入预测。逐日驱动有效表示至少有一个原生有效像元。`available_days` 和 `analyzed_days` 分别记录数据支持和实际纳入日数。聚合先逐窗推理，再以窗口真实日数聚合权重、主导频率、正负贡献、绝对贡献和熵。`dominant_by_mean_weight_code` 与 `dominant_by_frequency_code` 分别对应平均权重和日数加权频率。熵描述路由集中程度，归一化熵在 K=1 时为零。
 - `--cache-path` 使用版本化 Query Cache。`--cache-product` 使用已配置的产品缓存，必要时通过 `--config` 指定对应 `data.cache_paths`。`maps.json` 记录匹配、缺键、空条目以及在线特征计数。精确键包括空间中心、宽度、时间边界和模拟上下文。`--write-feature-cache` 只保存本次请求中在线生成的有效特征。已有缓存的特征定义或预处理身份不一致时会报错，可用在线模式生成符合当前 checkpoint 的查询子集。
 - **Signature** 分别输出训练累计量与本次数据子集新算的 FP64 责任度矩，含均值、方差、覆盖数、路由直方图、相对 checkpoint Signature 的距离分布及两种统计各自的距离矩阵。默认在同一数据上分别应用两个 Router。用 `--observed-tasks` 可限制为各标签对应 Router。Raw 按 Dynamic、Continuous Static、Categorical Static、Annual 和 Query Metadata 分组，按 Registry 还原连续量尺度，类别表附有按已覆盖类别质量归一后的比例。历史累计只保存责任度质量，样本覆盖数来自描述性计算。Signature 描述各专家接收的环境分布。
-- **Anchors 与 Fingerprint** 由固定清单中的真实环境样本选择，按区域、季节及 Raw 主要驱动的样本秩覆盖，保存 Query、ID、seed、特征身份和数据版本。各专家评估完全相同的 Anchor。Fingerprint NPZ 的残差张量为 `[anchor, task, expert]`，距离为配对响应 RMS，相关性用 Pearson，权重与实际贡献相似性用余弦。常数残差的 Pearson 与零向量的余弦记为缺失。Signature 距离与响应函数相似性各自解释。
-- **Drivers** 在每个 Anchor 上替换一个驱动的完整观测剖面。日驱动共同更换当前、前 1–7 日、前 8–90 日各自的均值和标准差，SOC 和 pH 只替换其各自的静态列。供体按季节、纬带、窗口长度、已有历史和空间支持匹配。CSV 含原始对照与经验分位数剖面的 base、专家残差、权重、加权贡献和最终预测。JSON 记录实际替换列、样本和供体 ID。无法构造合法对照时记录原因。这些结果用于解释模型敏感性。
-- **Ablation** 对固定 Validation 逐产品、逐真实监督任务池化物理误差。直接移除为 `Y_full - C_k`。Router 重新归一化用其余概率除以剩余质量并重新组合残差。剩余质量为零时使用共享 base，并报告样本数。CSV 中差值为移除后的 RMSE、MAE、R²、MSE 减去原模型。报告采用样本等权的物理输出，源校准属于训练损失配置。Signature、Anchors 与 Ablation 均支持 `--product`，Signature 和 Anchors 也支持 `--split train`。
+- **Anchors 与 Fingerprint** 由固定清单中的真实环境样本选择，按区域、季节及 Raw 主要驱动的样本秩覆盖，保存 Query、ID、seed、特征身份和数据版本。各专家评估完全相同的 Anchor。Fingerprint NPZ 的专家输出张量为 `[anchor, task, expert]`，距离为配对响应 RMS，相关性用 Pearson，权重与实际贡献相似性用余弦。常数响应的 Pearson 与零向量的余弦记为缺失。Signature 距离与响应函数相似性各自解释。
+- **Drivers** 在每个 Anchor 上替换一个驱动的完整观测剖面。日驱动共同更换当前、前 1–7 日、前 8–90 日各自的均值和标准差，SOC 和 pH 只替换其各自的静态列。供体按季节、纬带、窗口长度、已有历史和空间支持匹配。CSV 含原始对照与经验分位数剖面的 base、专家输出、权重、加权贡献和最终预测。JSON 记录实际替换列、样本和供体 ID。无法构造合法对照时记录原因。这些结果用于解释模型敏感性。
+- **Ablation** 对固定 Validation 逐产品、逐真实监督任务池化物理误差。直接移除为 `Y_full - C_k`。Router 重新归一化用其余概率除以剩余质量并重新组合专家输出。剩余质量为零时使用 base（无共享分支时为零），并报告样本数。CSV 中差值为移除后的 RMSE、MAE、R²、MSE 减去原模型。报告采用样本等权的物理输出，源校准属于训练损失配置。Signature、Anchors 与 Ablation 均支持 `--product`，Signature 和 Anchors 也支持 `--split train`。
 - **Growth History** 导出所选训练阶段的实际监测、决策、候选 Validation、历史退化与父子谱系。新接纳事件同时保存 `before-<id>.pt` 和 `birth-<id>.pt`，分别含适配前 Live 模型和刚接纳的新模型。传入共同 `--anchors` 可比较父专家、新专家、base 和最终预测的变化。旧模型可显式传 `--before-checkpoint` 及 `--after-checkpoint`，前后快照缺失时报告该事件的比较不可用。未变化的 K 会显示为常数，接受与拒绝分别记录。
 
 ### 真实 Chamber Growth 验收

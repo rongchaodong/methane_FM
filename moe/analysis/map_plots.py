@@ -82,7 +82,7 @@ def plot_maps(output, paths, lat, lon, support, ids, single_window, contribution
         names = ("mean_base_physical", "mean_prediction_physical", "mean_total_contribution_physical")
         flux = [field(name, q) for name in names]
         magnitude = max(np.nan_to_num(np.abs(values), nan=0.).max(initial=0.) for values in flux) or 1.
-        for axis, values, title in zip(axes, flux, ("Shared base", "Final prediction", "Total expert contribution")):
+        for axis, values, title in zip(axes, flux, ("Base contribution", "Final prediction", "Total expert contribution")):
             mesh = _draw(axis, values, lat, lon, support, cmap="RdBu_r", vmin=-magnitude, vmax=magnitude)
             axis.set_title(title)
         figure.colorbar(mesh, ax=axes, label=FLUX_LABEL)

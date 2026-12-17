@@ -322,7 +322,8 @@ def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
     assert evaluated["expert_count"] == 1
 
 
-def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared_enabled", [True, False])
+def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypatch, shared_enabled):
     config = {"training": {"common": {
         "device": "cpu", "batch_size": 4, "epochs": 1, "training_seed": 41,
         "optimizer": "adamw", "scheduler": "plateau", "learning_rate": 0.01,
@@ -339,7 +340,7 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
     _, _, _, options = _settings(config, "finetune")
     torch.manual_seed(29)
     initial = ContinualMethaneMoE(
-        latent_dim=1, initial_num_experts=1, expert_hidden_dims=(),
+        latent_dim=1, initial_num_experts=1, expert_hidden_dims=(), shared_enabled=shared_enabled,
         shared_hidden_dims=(), router_hidden_dims=(), signature_guided_routing=False,
     )
     train = DataLoader(CachedSamples(16), batch_size=4, collate_fn=collate_samples,
@@ -430,21 +431,23 @@ def test_accepted_growth_recovers_with_child_optimizer_state(tmp_path, monkeypat
                for key in birth["model"] if key.startswith("experts.1.") and isinstance(birth["model"][key], torch.Tensor))
 
 
+@pytest.mark.parametrize("shared_enabled", [True, False])
 @pytest.mark.parametrize("new_pattern", [False, True])
-def test_synthetic_growth_requires_advantage_over_fixed_k(new_pattern):
+def test_synthetic_growth_requires_advantage_over_fixed_k(new_pattern, shared_enabled):
     torch.set_num_threads(1)
     torch.manual_seed(7)
     inputs = torch.linspace(-1, 1, 128)[:, None]
     target = (torch.where(inputs[:, 0] < 0, 2 * inputs[:, 0], -2 * inputs[:, 0])
               if new_pattern else 2 * inputs[:, 0])
     model = ContinualMethaneMoE(
-        latent_dim=1, initial_num_experts=1, shared_hidden_dims=(),
+        latent_dim=1, initial_num_experts=1, shared_hidden_dims=(), shared_enabled=shared_enabled,
         expert_hidden_dims=(), router_hidden_dims=(), signature_guided_routing=False,
     ).eval()
     with torch.no_grad():
-        model.shared[0].weight.fill_(2)
-        model.shared[0].bias.zero_()
-        model.experts[0][0].weight.zero_()
+        if shared_enabled:
+            model.shared[0].weight.fill_(2)
+            model.shared[0].bias.zero_()
+        model.experts[0][0].weight.fill_(0 if shared_enabled else 2)
         model.experts[0][0].bias.zero_()
     candidates = {mode: CandidateTrainer(model, 0, "expert_g000000", mode)
                   for mode in ("router_only", "fixed_k", "fixed_k_continued", "growing_k")}

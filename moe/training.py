@@ -475,8 +475,9 @@ def _set_training_temperature(model, options, steps):
 
 
 def _shared_task_diagnostics(model, objectives, scaler, cosine):
-    shared = [parameter for mlp in (model.shared, *model.experts) for parameter in mlp[:-1].parameters()
-              if parameter.requires_grad]
+    # The hidden layers of every expert are shared by both task outputs.
+    shared = [parameter for mlp in (model.shared, *model.experts) if mlp is not None
+              for parameter in mlp[:-1].parameters() if parameter.requires_grad]
     if not shared:
         return {}
     vectors = [
@@ -1515,6 +1516,8 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     runtime_keys = {"output_dir", "log_interval_steps", "checkpoint_interval_steps"}
     resume_training = {key: value for key, value in effective["training"].items() if key not in runtime_keys}
     saved_training = {key: value for key, value in past_settings["training"].items() if key not in runtime_keys} if resume else {}
+    if resume and "shared_enabled" not in past_settings["moe"]:
+        past_settings = {**past_settings, "moe": {**past_settings["moe"], "shared_enabled": True}}
     if resume and not simulation:
         past_data_config = {key: value for key, value in past_settings["data"].items() if key not in RETIRED_SIMULATION_DATA}
         past_data_config.setdefault("simulation_manifest_dir", effective["data"]["simulation_manifest_dir"])

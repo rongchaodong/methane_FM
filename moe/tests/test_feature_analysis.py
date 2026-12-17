@@ -49,17 +49,29 @@ def test_group_balanced_split_preserves_both_task_outputs():
                                before["routing"][..., 1], atol=1e-6, rtol=0)
 
 
-def test_analysis_contributions_sum_to_physical_prediction():
+@pytest.mark.parametrize("shared_enabled", [True, False])
+@torch.no_grad()
+def test_analysis_contributions_sum_to_physical_prediction(shared_enabled):
     model = ContinualMethaneMoE(
-        latent_dim=103, expert_hidden_dims=(16,), shared_hidden_dims=(16,),
+        latent_dim=103, expert_hidden_dims=(16,), shared_hidden_dims=(16,), shared_enabled=shared_enabled,
         label_normalization={"emission": {"mean": 7, "std": 3, "count": 2},
                              "uptake": {"mean": -2, "std": 0.5, "count": 2}},
     ).eval()
     inputs = torch.randn(5, 103)
+    for task in ("emission", "uptake"):
+        model.signatures.set_anchors(task, inputs, None)
     analysis = model.analyze(inputs, [{"status": "accepted"}])
     assert analysis["growth_history"] == [{"status": "accepted"}]
-    for task in ("emission", "uptake"):
+    for index, task in enumerate(("emission", "uptake")):
         row = analysis[task]
+        if not shared_enabled:
+            assert not row["shared_base_output"].any()
+            normalized = torch.stack([expert(inputs)[:, index] for expert in model.experts], dim=1)
+            expected = model.label_normalization.denormalize(normalized, index)
+            torch.testing.assert_close(row["expert_output"], expected)
+            torch.testing.assert_close(row["expert_weighted_contribution"], expected * row["routing_weights"])
+            torch.testing.assert_close(row["response_fingerprint_physical"][:, :5], expected.T)
+            assert not row["response_fingerprint_physical"][:, 5:].any()
         torch.testing.assert_close(row["shared_base_output"] + row["expert_weighted_contribution"].sum(-1),
                                    row["prediction"])
         torch.testing.assert_close(row["prediction"], model.predict_physical(inputs)[task])

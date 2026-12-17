@@ -246,6 +246,6 @@ def ablation_analysis(output, model, provider, loader, device, precision, metada
     write_json(output / "expert_ablation.json", {
         **metadata, "role": "validation", "metric_weighting": "sample equal, grouped by product and observed task",
         "metric_change": "removal minus full", "samples": int(sum(metric.count for metric in metrics.values())),
-        "renormalization_zero_mass": "Shared base for K=1 or when all remaining stored weights are zero",
+        "renormalization_zero_mass": "Zero flux" if model.shared is None else "Shared base",
         "prediction": "Physical MoE output before any optional source calibration used for fitting",
     })

@@ -116,6 +116,7 @@ def main(argv=None):
     provenance = checkpoint_provenance(payload)
     metadata = {"checkpoint": str(args.checkpoint.resolve()), "checkpoint_sha256": file_sha256(args.checkpoint),
                 "precision": args.precision, "device": str(device), "feature_provenance": provenance,
+                "shared_enabled": model.shared is not None,
                 "label_normalization": model.label_normalization.statistics,
                 "tasks": TARGET_TYPES, "experts": [
                     {"expert_id": row["expert_id"], "parent_expert_id": row["parent_expert_id"],

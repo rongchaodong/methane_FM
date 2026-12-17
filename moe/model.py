@@ -244,7 +244,7 @@ class ContinualMethaneMoE(nn.Module):
         normalization="none", dropout=0.0, routing_temperature=1.0,
         signature_guided_routing=True, signature_weight=0.1, signature_epsilon=0.01,
         signature_anchor_count=64, signature_distance_mode="legacy", signature_groups=None,
-        label_normalization=None,
+        label_normalization=None, shared_enabled=True,
     ):
         super().__init__()
         if initial_num_experts < 1 or latent_dim < 1 or signature_epsilon <= 0 or signature_anchor_count < 0:
@@ -252,6 +252,7 @@ class ContinualMethaneMoE(nn.Module):
         self.config = {
             "latent_dim": latent_dim, "initial_num_experts": initial_num_experts,
             "expert_hidden_dims": list(expert_hidden_dims), "shared_hidden_dims": list(shared_hidden_dims),
+            "shared_enabled": shared_enabled,
             "router_hidden_dims": list(router_hidden_dims), "activation": activation,
             "normalization": normalization, "dropout": dropout, "routing_temperature": routing_temperature,
             "signature_guided_routing": signature_guided_routing,
@@ -269,7 +270,7 @@ class ContinualMethaneMoE(nn.Module):
             raise ValueError("Signature weight must contain one or two nonnegative values")
         self.register_buffer("signature_weight", signature_weight.expand(2).reshape(1, 2, 1).clone())
         options = {"activation": activation, "normalization": normalization, "dropout": dropout}
-        self.shared = _mlp(latent_dim, shared_hidden_dims, 2, **options)
+        self.shared = _mlp(latent_dim, shared_hidden_dims, 2, **options) if shared_enabled else None
         self.experts = nn.ModuleList(
             _mlp(latent_dim, expert_hidden_dims, 2, **options) for _ in range(initial_num_experts)
         )
@@ -296,13 +297,15 @@ class ContinualMethaneMoE(nn.Module):
         if self.signature_guided_routing:
             penalty = self.signatures.distances(latent) * self.signature_weight
         routing = self.router(latent, penalty)
-        base = self.shared(latent)
-        residuals = torch.stack([expert(latent) for expert in self.experts], dim=-1)
-        prediction = base + (routing * residuals).sum(dim=-1)
+        base = self.shared(latent) if self.shared is not None else None
+        expert_outputs = torch.stack([expert(latent) for expert in self.experts], dim=-1)
+        prediction = (routing * expert_outputs).sum(dim=-1)
+        if base is not None:
+            prediction = base + prediction
         return {
             "emission": prediction[:, 0], "uptake": prediction[:, 1],
-            "routing": routing, "latent": latent, "expert_outputs": residuals,
-            "base": base,
+            "routing": routing, "latent": latent, "expert_outputs": expert_outputs,
+            "base": base if base is not None else torch.zeros_like(prediction),
         }
 
     @torch.no_grad()
@@ -321,19 +324,23 @@ class ContinualMethaneMoE(nn.Module):
         result = {"expert_ids": list(output["expert_ids"]), "expert_parent_ids": list(output["expert_parent_ids"]),
                   "growth_history": deepcopy(growth_history or [])}
         for index, task in enumerate(TARGET_TYPES):
-            scale = self.label_normalization.std[index]
+            fingerprint = self.signatures.fingerprint[index].clone()
+            physical = fingerprint * self.label_normalization.std[index]
+            if self.shared is None:
+                physical += self.label_normalization.mean[index] * self.signatures.anchor_mask[index]
+            expert_field = "expert_output" if self.shared is None else "expert_residual_output"
             result[task] = {
                 "dominant_expert_id": output["dominant_expert_id"][:, index].tolist(),
                 "routing_weights": output["routing_weights"][:, index],
                 "router_entropy": output["routing_entropy"][:, index],
                 "normalized_router_entropy": output["normalized_entropy"][:, index],
-                "expert_residual_output": output["residual_physical"][:, index],
+                expert_field: output["residual_physical"][:, index],
                 "expert_weighted_contribution": output["contribution_physical"][:, index],
                 "shared_base_output": output["base_physical"][:, index],
                 "prediction": output["prediction_physical"][:, index],
                 "signature": {key: output["signature"][key][index] for key in ("weight", "mean", "variance")},
-                "response_fingerprint_normalized": self.signatures.fingerprint[index].clone(),
-                "response_fingerprint_physical": self.signatures.fingerprint[index].clone() * scale,
+                "response_fingerprint_normalized": fingerprint,
+                "response_fingerprint_physical": physical,
                 "reference_anchors": self.signatures.anchors[index, self.signatures.anchor_mask[index]].clone(),
             }
         return result

@@ -281,6 +281,8 @@ Observation 续训核对确定的 epoch 排列与已提交批次。Growth Probe 
 
 Without Simulation Pretraining 对照使用随机初始化的 K=4 MoE。推荐用正式 Simulation Training 清单中的归一化统计控制标签尺度，配置和输出目录见启动示例。 [独立对照](moe/README.md#without-simulation-pretraining)
 
+[仅专家的观测 MoE](moe/README.md#仅专家的观测-moe) 关闭共享预测器，四个初始专家各用 `135 → 32 → GELU → 2` 直接预测归一化通量。它沿用无预训练对照的标签尺度、冻结 Encoder、观测划分与四候选 Growth。旧配置和 checkpoint 默认启用共享预测器。
+
 ## Task 6B 时序基线
 
 历史 Task 6B 实验曾按五个产品分别训练。四个固定特征实验只更新 `Input → Linear(32) → GELU → Linear(1)` 的回归头。端到端实验同一步更新空间 Cross Attention、GRU、时间读出和回归头。Encoder 沿用 Task 6A 的逐日原生空间读入、4 个注意力头、单层单向 GRU、独立初始状态和 90 天历史。当前 Query 内的状态读出 64 维向量。1979 年开头沿用已有 ERA5 可见范围。

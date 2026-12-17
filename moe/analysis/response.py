@@ -1,4 +1,4 @@
-"""Shared reference anchors, residual fingerprints and raw-driver sensitivity."""
+"""Shared reference anchors, expert fingerprints and raw-driver sensitivity."""
 
 from collections import defaultdict
 from hashlib import sha256
@@ -173,9 +173,10 @@ def save_fingerprint(output, model, anchors, metadata, batch_size, precision):
              **{name: data[q, i, j] if np.isfinite(data[q, i, j]) else None for name, data in comparison.items()}}
             for q, task in enumerate(TARGET_TYPES) for i, left in enumerate(ids) for j, right in enumerate(ids)]
     write_csv(output / "response_similarity.csv", rows, rows[0].keys())
+    quantity = "flux" if model.shared is None else "residual"
     for q, task in enumerate(TARGET_TYPES):
         matrix_plot(output / f"fingerprint_{task}", response["residual_normalized"][:, q].T, ids,
-                    f"{task.title()} residual responses", xlabel="Shared anchor order", unit="Normalized residual",
+                    f"{task.title()} expert responses", xlabel="Shared anchor order", unit=f"Normalized {quantity}",
                     diverging=True)
 
 
