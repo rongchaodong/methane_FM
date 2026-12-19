@@ -335,6 +335,15 @@ def test_candidate_training_and_growth_decisions():
     assert "historical_degradation:task:emission" in rejected["reasons"]
     torch.testing.assert_close(model.state_dict(), original)
     history["growing_k"] = metrics(0.9, 5)
+    strict = deepcopy(manager)
+    strict.require_live_improvement = True
+    for live_loss in (0.49, 0.5, 0.51):
+        _, reasons = strict.assess_comparison(
+            model, candidates, target | {"live": metrics(live_loss)}, history,
+            proposal=proposed, training_reports=reports, step=5, historical_stage_validation=None,
+            paired_improvement={"samples": 8, "improved_samples": 7,
+                                "by_task": {"emission": {"samples": 8, "improved_samples": 7}}})
+        assert reasons == (["no_live_improvement"] if live_loss <= 0.5 else [])
     selected, accepted = manager.decide_comparison(
         model, candidates, target, history, proposal=proposed, training_reports=reports,
         paired_improvement={"samples": 8, "improved_samples": 7, "median_gain": 0.2,

@@ -1516,6 +1516,11 @@ def run_training(config, stage, checkpoint=None, resume=None, output_dir=None, *
     runtime_keys = {"output_dir", "log_interval_steps", "checkpoint_interval_steps"}
     resume_training = {key: value for key, value in effective["training"].items() if key not in runtime_keys}
     saved_training = {key: value for key, value in past_settings["training"].items() if key not in runtime_keys} if resume else {}
+    if resume and "growth" in saved_training:
+        saved_training["growth"] = {"proposal_screening": True, "parent_selection": "nearest",
+                                    "hard_sample_training": False, "independent_child_signature": False,
+                                    "require_live_improvement": False,
+                                    **saved_training["growth"]}
     if resume and "shared_enabled" not in past_settings["moe"]:
         past_settings = {**past_settings, "moe": {**past_settings["moe"], "shared_enabled": True}}
     if resume and not simulation:

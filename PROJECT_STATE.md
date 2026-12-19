@@ -1,5 +1,29 @@
 # 项目状态
 
+## Global + Local CL 难例训练与独立子专家 Signature（2026-12-17）
+
+- 沿用全父专家配置，seed 42 从头训练。新增默认关闭的 `hard_sample_training`、`independent_child_signature`、`require_live_improvement`。本次均启用，候选预算从 16 步增至 128 步，其余训练设置不变。[实际配置](moe/runs/observation-experts-only-hard-signature-v1/global-local-cl/effective_config.json)
+- [四次增长](moe/runs/observation-experts-only-hard-signature-v1/global-local-cl/growth_history.json) 均选 uptake，每轮固定 439 / 1,753 条难例。16 个分裂均降低难例上的完整 MoE 误差，但全部提高验证探针上的 uptake 及联合 MSE，8 个仅因未优于 Live 被拒。每轮验证最优分裂均来自 expert_0002。14 个候选的父子 Signature 距离超过当轮原专家对的中位数。[逐候选分析](moe/runs/observation-experts-only-hard-signature-v1/global-local-cl/candidate_analysis.xlsx)
+- 主训练 1,680 步，候选另计 3,584 步，总计 193.856 秒。第 25 轮最佳，第 30 轮早停。最佳和最终均 K=4，模型、优化器、调度器与原固定 K=4 对照逐项相同。[完整测试](moe/runs/observation-experts-only-hard-signature-v1/global-local-cl/testing.json) FLUXNET / Chamber R² 为 0.75707 / 0.32361。
+
+## Global + Local CL 全父专家比较（2026-12-17）
+
+- `training.finetune.growth.parent_selection` 可选 `nearest`（默认）或 `all`。后者共用三个 Fixed-K 对照，逐个分裂全部 K 个父专家，只有通过原接纳条件且联合验证探针 MSE 最低的候选获得该轮新专家 ID。旧 checkpoint 默认使用最近 Signature。
+- 由上一轮关闭初筛的 [Global + Local CL](moe/runs/observation-experts-only-unscreened-v1/global-local-cl/testing.json) 配置仅更改父专家选择和输出目录，seed 42 从头训练。[四轮记录](moe/runs/observation-experts-only-all-parents-v1/global-local-cl/growth_history.json) 均选 uptake。20 个分裂中 12 个通过，step 570 和 840 选 expert_0002，690 全部拒绝，990 选 expert_g000000。最佳和最终均为 K=7，三次增长都在 expert_0002 分支。
+- [最佳第 25 轮完整测试](moe/runs/observation-experts-only-all-parents-v1/global-local-cl/testing.json) 的 FLUXNET / Chamber R² 为 0.75764 / 0.32381，最近父专家对照为 0.76046 / 0.32373。完整验证损失从 0.184537 降至 0.183413，测试联合归一化 MSE 从 0.219176 升至 0.219850。候选验证收益未带来一致的测试提升。
+
+## 关闭 Observation MoE 候选结构初筛（2026-12-17）
+
+- `training.finetune.growth.proposal_screening` 默认开启，旧 checkpoint 兼容。关闭后按任务取误差平方最大的 25% 难例，保留结构诊断，按难例 MSE 选任务。监测、完整 Training Probe、四候选预算和接纳规则不变。[三组结果与逐次比较](moe/runs/observation-experts-only-unscreened-v1/results.xlsx)
+- 三组 seed 42 均用满 4 次比较，全部选择 uptake。[Physics AE](moe/runs/observation-experts-only-unscreened-v1/physics/growth_history.json) 和 [Global CL](moe/runs/observation-experts-only-unscreened-v1/global-cl/growth_history.json) 各拒绝 4 次，best 和 last 的模型及优化状态与对应旧实验逐项一致。
+- [Global + Local CL](moe/runs/observation-experts-only-unscreened-v1/global-local-cl/growth_history.json) 在 step 570、810、930 接纳同一分支的 3 个专家，690 拒绝。最佳第 25 轮及最终均 K=7。[完整测试](moe/runs/observation-experts-only-unscreened-v1/global-local-cl/testing.json) FLUXNET / Chamber R² 从 0.75707 / 0.32361 变为 0.76046 / 0.32373，完整验证损失从 0.183422 升至 0.184537。三次接纳的联合探针 MSE 均优于最佳 Fixed-K，但略高于 Live。新专家在两任务的平均权重合计 9.56% / 12.20%，Top-1 合计 0.41% / 0%。
+
+## 仅专家的 Observation MoE 与冻结 CL Encoder（2026-12-17）
+
+- 以 `observation_experts_only.yaml` 为基准，沿用独立 MLP 的两个 Encoder。实际配置只变更了 Encoder 路径、相关指纹和输出目录。复用 Raw103D 缓存，在线计算 32D embedding。两组均从随机权重开始，seed 42，第 25 轮最佳，第 30 轮早停。
+- 完整测试的 FLUXNET / Chamber R² 分别为 [Global CL](moe/runs/observation-global-physics-experts-only-global-cl-v1/testing.json) 0.7336 / 0.3088 和 [Global + Local CL](moe/runs/observation-global-physics-experts-only-global-local-cl-v1/testing.json) 0.7571 / 0.3236。后者比原 Physics AE 简化 MoE 提高 0.0119 / 0.0413。
+- 原 Physics AE、Global CL 和 Global + Local CL 分别触发 12、8、9 次平台期，均保持 K=4。逐次核对 `metrics.jsonl`，58 条任务记录均只未通过 60% 残差同号率。离线逐次忽略该条件时，两任务都通过初筛，按难例均方残差均会选中 uptake。未实际比较候选，每组正式比较上限为 4 次。
+
 ## 仅专家的 Observation MoE（2026-12-16）
 
 - [独立配置](moe/configs/observation_experts_only.yaml) 从随机权重训练，去掉共享预测器，专家改为 `135 → 32 → GELU → 2`。可训练参数由 130,058 降为 18,760。旧 checkpoint 默认启用共享分支。与已完成的 [无预训练对照](moe/runs/observation-global-physics-from-scratch-sim-scale-v1/testing.json) 逐字段比较，仅有两项架构设置和输出目录不同。两组均只从 Simulation Training 清单读取标签尺度。

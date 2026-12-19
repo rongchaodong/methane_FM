@@ -12,7 +12,7 @@ from encoding.training import TrainingLog, restore_rng, seed_everything, to_devi
 
 from .checkpoint import save_checkpoint
 from .global_features import GLOBAL_FEATURE
-from .growth import CANDIDATE_MODES, CandidateTrainer, GrowthManager, fixed_comparators, isolated_candidate_rng
+from .growth import FIXED_MODES, CandidateTrainer, GrowthManager, fixed_comparators, isolated_candidate_rng
 from .model import TARGET_TYPES, supervision
 from .simulation import SimulationMembers
 
@@ -45,6 +45,30 @@ def _training_probe(model, provider, criterion, loader, device, amp_dtype):
     for key in ("query", "source", "product", "site_id"):
         merged_batch[key] = [value for row in batches for value in row[key]]
     return stats.result(model.num_experts), merged_output, merged_batch
+
+
+def _hard_batches(latent, labels, indices, batch_size):
+    """Use the frozen probe positions, including when resuming a pending comparison."""
+    batches = []
+    for start in range(0, len(indices), batch_size):
+        rows = indices[start:start + batch_size]
+        batch = {key: value[rows].cpu() if torch.is_tensor(value) else [value[i] for i in rows]
+                 for key, value in labels.items()}
+        batch["latent"] = latent[rows].cpu()
+        batches.append(batch)
+    return batches
+
+
+@torch.no_grad()
+def _hard_metrics(model, provider, criterion, batches, device, amp_dtype, task):
+    # Individual expert errors are diagnostics only. The optimizer uses the full MoE loss.
+    metrics, output, batch = _training_probe(model, provider, criterion, batches, device, amp_dtype)
+    target, types, _, _ = supervision(batch, device)
+    reference = criterion.label_normalization.normalize(target.float(), types)
+    experts = output["expert_outputs"][:, TARGET_TYPES.index(task)]
+    return {"normalized_mse": metrics["by_task"][task]["normalized_mse"],
+            "expert_mse": (experts - reference[:, None]).double().square().mean(0).tolist(),
+            "expert_weights": metrics["expert_weights"][task]}
 
 
 def _candidate_batches(loader, digest, max_batches):
@@ -115,6 +139,12 @@ def _migrate_optimizer(model, selected, live_optimizer, candidate_optimizer, cri
         if parameter in live_optimizer.state:
             next_optimizer.state[parameter] = deepcopy(live_optimizer.state[parameter])
     return next_optimizer
+
+
+def _rank_parent(trial):
+    # If none pass, keep the lowest-loss rejection for the single-round summary.
+    loss = trial["validation_loss"]
+    return (not trial["passed"], loss if loss is not None and math.isfinite(loss) else math.inf)
 
 
 def _copy_live_optimizer_state(model, live_optimizer, candidate, candidate_optimizer):
@@ -215,8 +245,9 @@ class GrowthEvaluation:
         started = perf_counter()
         train = _probe_features(self.train, provider, device) if self.reuse_features else self.train
         probe_seconds = perf_counter() - started
-        if pending is None:
+        if pending is None or growth.hard_sample_training or growth.independent_child_signature:
             metrics, prediction, labels = _training_probe(model, provider, criterion, train, device, amp_dtype)
+        if pending is None:
             monitor = growth.monitor(steps, metrics["data_loss"], metrics["samples"], model.num_experts)
             progress.update(last_growth_check_step=steps, epoch_growth_monitor=monitor)
             log.record({"event": "growth_monitor", "stage": stage, "epoch": epoch + 1,
@@ -232,6 +263,9 @@ class GrowthEvaluation:
         else:
             proposal = pending
 
+        if growth.hard_sample_training:
+            train = _hard_batches(prediction["latent"], labels, proposal["hard_indices"], options["batch_size"])
+        split_inputs = prediction["latent"] if growth.independent_child_signature else None
         before = output / f"before-{proposal['candidate_id']}.pt"
         birth = output / f"birth-{proposal['candidate_id']}.pt"
         if pending is None or not before.exists():
@@ -239,7 +273,7 @@ class GrowthEvaluation:
         persist(output / "last.pt", current=current)
         comparison_started = perf_counter()
         selected, candidate_optimizer, record = self.compare(model, optimizer, proposal, train, replay, teacher,
-                                                              stage, epoch + 1, birth)
+                                                              stage, epoch + 1, birth, split_inputs=split_inputs)
         if selected is not model:
             from .training import _scheduler
 
@@ -268,22 +302,28 @@ class GrowthEvaluation:
                     f"{cost['optimizer_steps']} candidate updates | {cost['seconds']:.1f}s")
         return current
 
-    def compare(self, model, optimizer, proposal, train, replay, teacher, stage, epoch, birth):
+    def compare(self, model, optimizer, proposal, train, replay, teacher, stage, epoch, birth, *, split_inputs=None):
         from .training import _optimizer, _set_training_temperature, run_epoch
 
         options, criterion, provider = self.options, self.criterion, self.provider
         device, amp_dtype = self.device, self.amp_dtype
         steps = proposal["step"]
-        modes = CANDIDATE_MODES
+        all_parents = self.growth.parent_selection == "all"
+        parents = ({f"growing_k:{i}": i for i in range(model.num_experts)}
+                   if all_parents else {"growing_k": proposal["parent"]})
         candidates, optimizers, reports = {}, {}, {}
         candidate_options = {**options, "learning_rate": options["candidate_learning_rate"]}
         live_temperature = float(model.router.temperature)
         live_lrs = [group["lr"] for group in optimizer.param_groups]
-        for mode in modes:
+        for key in (*FIXED_MODES, *parents):
+            mode = "growing_k" if key in parents else key
             started = perf_counter()
             digest = sha256()
+            independent = mode == "growing_k" and self.growth.independent_child_signature
             with isolated_candidate_rng(device, options["training_seed"] + steps):
-                candidate = CandidateTrainer(model, proposal["parent"], proposal["candidate_id"], mode)
+                candidate = CandidateTrainer(model, parents.get(key), proposal["candidate_id"], mode)
+                if independent:
+                    split_error = candidate.start_independent_signature(split_inputs, parents[key])
                 candidate_criterion = deepcopy(criterion).requires_grad_(False).eval()
                 candidate_optimizer = _optimizer(candidate.model, candidate_criterion, candidate_options)
                 if mode == "fixed_k_continued":
@@ -300,7 +340,7 @@ class GrowthEvaluation:
                 )
             ids = [entry["expert_id"] for entry in candidate.model.expert_records]
             changed = (candidate.model.signatures.weight != signatures_before).cpu().tolist()
-            reports[mode] = {"optimizer_steps": metrics["optimizer_steps"], "samples": metrics["samples"],
+            reports[key] = {"optimizer_steps": metrics["optimizer_steps"], "samples": metrics["samples"],
                              "requested_optimizer_steps": options["candidate_steps"],
                              "skipped_nonfinite_gradients": metrics["skipped_nonfinite_gradients"],
                              "seconds": perf_counter() - started, "member_sha256": digest.hexdigest(),
@@ -316,8 +356,16 @@ class GrowthEvaluation:
                                                    for task, mask in zip(TARGET_TYPES, changed)},
                              "optimizer_initialization": ("independent_live_state_copy" if mode == "fixed_k_continued"
                                                           else "fresh")}
+            if independent:
+                sig = candidate.model.signatures
+                parent, child = parents[key], candidate.index
+                distance = sig.diagnostics()["signature_distance"]
+                reports[key].update(split_max_error=split_error,
+                                    child_mass=sig.weight[:, child].tolist(),
+                                    parent_distance=distance[:, parent, child].tolist(),
+                                    child_initialized=sig.initialized[:, child].tolist())
             candidate.model.router.set_temperature(live_temperature)
-            candidates[mode], optimizers[mode] = candidate, candidate_optimizer
+            candidates[key], optimizers[key] = candidate, candidate_optimizer
 
         prepared, evaluated = {}, {}
         validation_feature_seconds = 0.
@@ -338,19 +386,62 @@ class GrowthEvaluation:
         target = evaluate(self.validation)
         historical = evaluate(self.historical) if self.historical is not None else None
         panels = {name: evaluate(loader) for name, loader in self.historical_panels.items()}
-        paired = _paired_improvement(candidates, target, proposal["task"], provider, criterion,
-                                     prepared[self.validation], device, amp_dtype)
-        selected, decision = self.growth.decide_comparison(
-            model, candidates, target, historical, proposal=proposal, training_reports=reports,
-            paired_improvement=paired, step=steps, birth_checkpoint=birth, historical_stage_validation=panels,
-        )
+        hard_metrics = {}
+        if self.growth.hard_sample_training:
+            models = {"live": model, **{name: candidate.model for name, candidate in candidates.items()}}
+            hard_metrics = {name: _hard_metrics(net, provider, criterion, train, device, amp_dtype, proposal["task"])
+                            for name, net in models.items()}
+
+        def comparison(values, key):
+            if values is None:
+                return None
+            return {name: row for name, row in values.items() if name not in parents} | {"growing_k": values[key]}
+
+        trials = []
+        chosen_key = "growing_k"
+        for key, parent in parents.items():
+            pool = comparison(candidates, key)
+            scores = comparison(target, key)
+            paired = _paired_improvement(pool, scores, proposal["task"], provider, criterion,
+                                         prepared[self.validation], device, amp_dtype)
+            parent_id = model.expert_records[parent]["expert_id"]
+            args = dict(proposal={**proposal, "parent": parent, "parent_expert_id": parent_id},
+                        training_reports=comparison(reports, key), paired_improvement=paired, step=steps,
+                        historical_stage_validation={name: comparison(panel, key) for name, panel in panels.items()})
+            if not all_parents:
+                selected, decision = self.growth.decide_comparison(
+                    model, pool, scores, historical, birth_checkpoint=birth, **args)
+                break
+            evidence, reasons = self.growth.assess_comparison(
+                model, pool, scores, comparison(historical, key), **args)
+            loss = scores["growing_k"]["weighted_normalized_mse"]
+            live_loss = scores["live"]["weighted_normalized_mse"]
+            trials.append({"parent": parent, "parent_expert_id": parent_id,
+                           "validation_loss": loss,
+                           "gain_vs_live": live_loss - loss if None not in (live_loss, loss) else None,
+                           "gain_vs_best_fixed": evidence.get("raw_gain"),
+                           "passed": not reasons, "reasons": reasons, "evidence": evidence})
+
+        if all_parents:
+            best = min(trials, key=_rank_parent)
+            for trial in trials:
+                trial["selected"] = trial is best and trial["passed"]
+            chosen_key = f"growing_k:{best['parent']}"
+            evidence = best["evidence"]
+            evidence["selected_parent_expert_id"] = best["parent_expert_id"] if best["passed"] else None
+            selected, decision = self.growth.commit_comparison(
+                model, candidates[chosen_key], evidence, best["reasons"], birth)
+            target, historical, panels = (evidence["target_validation"], evidence["historical_validation"],
+                                          evidence["historical_stage_validation"])
         decision["historical_scope"] = self.historical_scope
         if selected is not model:
             selected.expert_records[-1]["creation_stage"] = stage
-        return selected, optimizers["growing_k"], {
+        return selected, optimizers[chosen_key], {
             "event": "growth", "stage": stage, "epoch": epoch, "optimizer_steps": steps, "proposal": proposal,
             "decision": decision, "target_validation": target, "historical_validation": historical,
-            "historical_stage_validation": panels, "training_reports": reports,
+            "historical_stage_validation": panels, "training_reports": comparison(reports, chosen_key),
+            **({"parent_candidates": trials} if all_parents else {}),
+            **({"hard_training": hard_metrics} if hard_metrics else {}),
             "growth_validation_members_sha256": self.identity["validation"]["members_sha256"],
             "expert_count": selected.num_experts,
             "candidate_cost": {"training_samples": sum(report["samples"] for report in reports.values()),

@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, Dataset
 from encoding import QuerySpec
 from moe.checkpoint import load_checkpoint, restore_encoder, restore_model
 from moe.growth import CandidateTrainer, GrowthManager
-from moe.growth_run import _copy_live_optimizer_state, _paired_improvement, fit_with_growth
+from moe.growth_run import GrowthEvaluation, _copy_live_optimizer_state, _paired_improvement, fit_with_growth
 from moe.model import ContinualMethaneMoE, MoELoss
 from moe.training import ObservationBatchSampler, _optimizer, _pass_batches, _settings, _verify_observation_sampling
 
@@ -272,23 +272,102 @@ def test_observation_early_stopping_uses_full_validation_and_resumes(tmp_path, m
     assert load_checkpoint(fit(last)["checkpoint"])["progress"]["optimizer_steps"] == 6
 
 
-def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
+def test_unscreened_proposal_keeps_diagnostics_ranking_and_safety_checks():
+    model = ContinualMethaneMoE(latent_dim=1, initial_num_experts=2, shared_enabled=False)
+    model.signatures.weight.fill_(1)
+    samples = CachedSamples(8)
+    batch = collate_samples([samples[i] for i in range(len(samples))])
+    batch["target_type"][4:] = 1
+    batch["target"].zero_()
+    batch["site_id"] = ["single"] * 8
+    output = {"latent": torch.tensor([[-1.], [1.], [0.], [0.]] * 2),
+              "emission": torch.tensor([-1., 1., 0., 0.] * 2),
+              "uptake": torch.tensor([-2., 2., 0., 0.] * 2)}
+    options = dict(min_samples=6, candidate_fraction=0.5, min_time_periods=3, min_contexts=3,
+                   max_environment_dispersion_ratio=1.25, min_signed_residual_consistency=0.6,
+                   warmup_steps=0, monitor_only=False)
+
+    def propose(manager):
+        return manager.propose(model, output, batch, MoELoss(), step=1, monitor_event={"triggered": True})
+
+    assert not propose(GrowthManager(**options))["ready"]
+    screened = propose(GrowthManager(**{**options, "min_samples": 2}))
+    assert not screened["ready"]
+    manager = GrowthManager(**options, proposal_screening=False)
+    assert manager.monitor(1, 1., 5, 2)["status"] == "pending_insufficient_data"
+    proposal = propose(manager)
+    assert proposal["ready"] and proposal["task"] == "uptake"
+    assert proposal["task_evidence"] == screened["task_evidence"]
+    assert proposal["hard_samples"] == 2 and proposal["task_samples"] == 4
+    assert proposal["time_periods"] == proposal["contexts"] == 1
+    assert proposal["environment_dispersion_ratio"] == pytest.approx(2.)
+    assert proposal["residual_sign_counts"] == {"positive": 1, "negative": 1}
+    assert proposal["residual_sign_consistency"] == 0.5
+    hard = propose(GrowthManager(**options, proposal_screening=False, hard_sample_training=True))
+    assert sorted(hard["hard_indices"]) == [4, 5]
+    assert "hard_indices" not in proposal
+    assert not propose(GrowthManager(**options, proposal_screening=False, max_experts=2))["ready"]
+    model.signatures.weight[1].zero_()
+    assert propose(manager)["task"] == "emission"
+    output["emission"][0] = torch.nan
+    assert not propose(manager)["ready"]
+    batch["quality_mask"].zero_()
+    assert not propose(manager)["task_evidence"]
+
+
+def test_independent_signature_uses_only_new_responsibilities():
+    model = ContinualMethaneMoE(latent_dim=1, initial_num_experts=2, shared_enabled=False).eval()
+    model.signatures.weight.fill_(120)
+    model.signatures.mean.fill_(3)
+    model.signatures.m2.fill_(60)
+    x = torch.tensor([[-1.], [1.], [5.]])
+    candidate = CandidateTrainer(model, 1)
+    assert candidate.start_independent_signature(x, 1) < 1e-6
+    sig = candidate.model.signatures
+    assert not sig.initialized[:, 2].any()
+    routing = torch.tensor([[[.25, .5, .25]], [[.25, .25, .5]], [[0., 0., 1.]]]).expand(-1, 2, -1)
+    sig.update(x, routing, torch.tensor([[0., 1.], [0., 1.], [0., 0.]]), expert_indices=[2])
+    for field in sig.statistics:
+        assert torch.equal(getattr(sig, field)[:, :2], getattr(model.signatures, field))
+    assert sig.initialized[:, 2].tolist() == [False, True]
+    assert sig.weight[1, 2].item() == .75
+    assert sig.mean[1, 2].item() == pytest.approx(1 / 3)
+    assert sig.variance[1, 2].item() == pytest.approx(8 / 9)
+    assert torch.isfinite(sig.distances(x)).all()
+    promoted = candidate.promote()
+    restored = ContinualMethaneMoE.from_metadata(promoted.metadata())
+    restored.load_state_dict(promoted.state_dict())
+    assert_model_equal(promoted.state_dict(), restored.state_dict())
+    restored.signatures.update(x, routing, torch.ones(3, 2))
+    assert restored.signatures.initialized.all()
+    assert (restored.signatures.weight[:, :2] > 120).all()
+
+
+@pytest.mark.parametrize("screening, shared, guided, selection, hard", [
+    (True, True, False, "nearest", False), (False, False, True, "nearest", False),
+    (False, False, True, "all", False), (False, False, True, "all", True),
+])
+def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path, screening, shared, guided, selection, hard):
+    count = 3 if selection == "all" else 1
     base = {"training": {"common": {
         "device": "cpu", "batch_size": 4, "epochs": 1, "training_seed": 31,
-        "optimizer": "adamw", "scheduler": "none", "learning_rate": 0.01,
+        "optimizer": "adamw", "scheduler": "plateau", "learning_rate": 0.01,
         "candidate_steps": 1, "training_probe_batches_per_product": 1,
         "historical_probe_batches_per_product": 1,
         "growth": {"mode": "monitor", "warmup_steps": 0, "monitoring_interval_steps": 1,
                    "plateau_window": 1, "min_relative_improvement": 1.0,
                    "min_samples": 4, "min_validation_samples": 4, "min_replay_samples": 4,
-                   "min_time_periods": 1, "min_contexts": 2,
+                   "proposal_screening": screening, "parent_selection": selection,
+                   "hard_sample_training": hard, "independent_child_signature": hard,
+                   "require_live_improvement": hard,
+                   "min_time_periods": 1 if screening else 3, "min_contexts": 2,
                    "min_effect_size": 1e9, "complexity_penalty": 0.0,
                    "max_historical_degradation": 0.0, "min_improved_fraction": 0.5},
     }}}
     torch.manual_seed(17)
     initial = ContinualMethaneMoE(
-        latent_dim=1, initial_num_experts=1, expert_hidden_dims=(),
-        shared_hidden_dims=(), router_hidden_dims=(), signature_guided_routing=False,
+        latent_dim=1, initial_num_experts=count, expert_hidden_dims=(), shared_enabled=shared,
+        shared_hidden_dims=(), router_hidden_dims=(), signature_guided_routing=guided,
     )
     train = DataLoader(CachedSamples(16), batch_size=4, collate_fn=collate_samples,
                        generator=torch.Generator())
@@ -297,15 +376,15 @@ def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
     historical = DataLoader(CachedSamples(4, month=3), batch_size=4, collate_fn=collate_samples,
                             generator=torch.Generator())
 
-    def fit(directory, mode):
+    def fit(directory, mode, resume=None):
         config = deepcopy(base)
         config["training"]["common"]["growth"]["mode"] = mode
         _, _, _, options = _settings(config, "finetune")
-        model = deepcopy(initial)
+        model = restore_model(resume) if resume else deepcopy(initial)
         return fit_with_growth(
             model, CachedProvider(), MoELoss(label_normalization=model.label_normalization),
-            (train, validation), {}, historical, config, options, "finetune", None, None,
-            torch.device("cpu"), None, directory, [],
+            (train, validation), {}, historical, config, options, "finetune", resume, None,
+            torch.device("cpu"), None, directory, list(resume["progress"]["history"]) if resume else [],
             {"train": train.dataset.provenance, "validation": validation.dataset.provenance},
             historical_panels={"synthetic_history": historical},
         )
@@ -314,12 +393,85 @@ def test_rejected_growth_keeps_live_cached_training_unchanged(tmp_path):
     evaluated = load_checkpoint(fit(tmp_path / "evaluate", "evaluate")["checkpoint"])
     decisions = [row for row in evaluated["progress"]["history"] if row.get("event") == "growth"]
     assert decisions and all(row["decision"]["status"] == "rejected" for row in decisions)
+    if not screening:
+        assert all(row["proposal"]["hard_samples"] == 1 for row in decisions)
+        assert all(report["samples"] == (1 if hard else 4)
+                   for row in decisions for report in row["training_reports"].values())
+    if hard:
+        before = load_checkpoint(tmp_path / "evaluate" / "before-expert_g000000.pt")
+        resumed = load_checkpoint(fit(tmp_path / "resume", "evaluate", before)["checkpoint"])
+        first = next(x for x in resumed["progress"]["history"] if x["event"] == "growth")
+        assert first["proposal"]["hard_indices"] == decisions[0]["proposal"]["hard_indices"]
+        assert first["hard_training"] == decisions[0]["hard_training"]
+        assert first["target_validation"]["live"]["samples"] == 4
+        assert_model_equal(evaluated["model"], resumed["model"])
+        for trial in first["parent_candidates"]:
+            reports = trial["evidence"]["training_reports"]
+            assert len({r["member_sha256"] for r in reports.values()}) == 1
+            assert reports["growing_k"]["child_initialized"] == [True, False]
     assert all(row["historical_stage_validation"]["synthetic_history"]["live"]["samples"] == 4
                for row in decisions)
     assert_model_equal(monitored["model"], evaluated["model"])
     torch.testing.assert_close(monitored["optimizer"], evaluated["optimizer"], rtol=0, atol=0)
+    assert monitored["scheduler"] == evaluated["scheduler"]
     assert torch.equal(monitored["rng"]["torch"], evaluated["rng"]["torch"])
-    assert evaluated["expert_count"] == 1
+    assert evaluated["expert_count"] == count
+    if selection == "all":
+        for row in decisions:
+            assert row["decision"]["selected_parent_expert_id"] is None
+            assert len(row["parent_candidates"]) == count
+            assert all(not p["passed"] and not p["selected"] for p in row["parent_candidates"])
+            assert row["candidate_cost"]["optimizer_steps"] == 3 + count
+
+
+def test_all_parents_share_controls_and_promote_only_lowest_passing_loss(tmp_path, monkeypatch):
+    settings = {"training": {"common": {
+        "device": "cpu", "batch_size": 4, "candidate_steps": 2,
+        "training_probe_batches_per_product": 1, "growth_validation_probe_batches_per_product": 1,
+    }}}
+    _, _, _, options = _settings(settings, "finetune")
+    torch.manual_seed(31)
+    model = ContinualMethaneMoE(latent_dim=1, initial_num_experts=4, shared_enabled=False)
+    criterion = MoELoss(label_normalization=model.label_normalization)
+    optimizer = _optimizer(model, criterion, options)
+    loaders = [DataLoader(CachedSamples(4, month=m), batch_size=4, collate_fn=collate_samples)
+               for m in (1, 2)]
+    growth = GrowthManager(parent_selection="all", proposal_screening=False, monitor_only=False)
+    evaluation = GrowthEvaluation(growth, CachedProvider(), criterion, loaders, options, torch.device("cpu"),
+                                  None, protect_history=False)
+    batch = next(iter(loaders[0]))
+    model.signatures.weight.fill_(1)
+    proposal = growth.propose(model, model(batch["latent"]), batch, criterion, step=10,
+                              monitor_event={"triggered": True})
+    assert "parent" not in proposal and len(proposal["parent_expert_ids"]) == 4
+    original = deepcopy(model.state_dict())
+    branches = []
+
+    def assess(live, pool, scores, historical, **kwargs):
+        parent = kwargs["proposal"]["parent"]
+        assert live is model and parent == len(branches)
+        assert all(c.original is live for c in pool.values())
+        assert len({q["member_sha256"] for q in kwargs["training_reports"].values()}) == 1
+        branches.append(pool)
+        # The lowest loss fails another requirement. Two other parents qualify.
+        scores["growing_k"]["weighted_normalized_mse"] = [0.1, 0.4, 0.2, 0.3][parent]
+        return {"step": 10, "target_validation": scores, "historical_validation": historical,
+                "historical_stage_validation": {}}, (["target_task_effect_size"] if parent in (0, 3) else [])
+
+    monkeypatch.setattr(growth, "assess_comparison", assess)
+    chosen, child_optimizer, record = evaluation.compare(
+        model, optimizer, proposal, loaders[0], {}, None, "finetune", 1, tmp_path / "birth.pt")
+    assert len(branches) == 4
+    for mode in ("router_only", "fixed_k", "fixed_k_continued"):
+        assert len({id(pool[mode]) for pool in branches}) == 1
+    assert len({id(pool["growing_k"].model) for pool in branches}) == 4
+    assert chosen is branches[2]["growing_k"].model
+    assert chosen.expert_records[-1]["parent_expert_id"] == "expert_0002"
+    assert all(p in child_optimizer.state for p in chosen.experts[-1].parameters())
+    assert [trial["selected"] for trial in record["parent_candidates"]] == [False, False, True, False]
+    assert record["candidate_cost"]["optimizer_steps"] == 14
+    assert [row["status"] for row in growth.history] == ["proposed", "accepted"]
+    assert_model_equal(original, model.state_dict())
 
 
 @pytest.mark.parametrize("shared_enabled", [True, False])

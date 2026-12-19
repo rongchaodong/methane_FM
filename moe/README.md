@@ -50,7 +50,19 @@ d_{k,q}^{\mathrm{legacy}}(X)=\frac{1}{D}\sum_d\frac{(X_d-\mu_{k,q,d})^2}{\sigma^
 
 1. **Simulation Pretraining** 同时训练共享预测、Router 和专家。TEM 和 MeMo 用原生矩形支持预测通量率。训练按全池不放回的固定 epoch 计划。默认配置用于 monitor-only 对照，独立 Growing 配置启用四候选评估。
 2. **Observation Fine-tuning** 用一个阶段训练 MoE。使用 `--checkpoint` 继承已有模型和 Training 归一化，使用 `--resume` 恢复已有微调。`--from-scratch` 随机初始化并标记 `observation_from_scratch`，默认按观测 Training 拟合尺度，也可显式读取 Simulation Training 的标签统计。模拟和历史观测 Replay 各自配置 `training.finetune.replay.simulation` 与 `replay.observation` 的 `weight`、`sources` 和可选 cache 参数，默认关闭。用已有观测 checkpoint 微调新数据时，指定新的 `data.observation_cohort`，历史观测 Training 由该 checkpoint 的清单继承。`distillation_weight` 默认是零，启用后使用阶段入口快照在当前 Training Query 上蒸馏。Teacher 与自己的拓扑一起随 checkpoint 保存。
-3. **Expert Growth** 在观测阶段经过 optimizer warm-up 后，用固定 Training Probe 的 MSE 监测。多个窗口的相对改善不足时启动评估。候选难例需有足够样本、多个时间段与环境上下文。残差符号和环境离散度提供筛选证据，最近的输入 Signature 确定 Parent。
+3. **Expert Growth** 在观测阶段经过 optimizer warm-up 后，用固定 Training Probe 的 MSE 监测。多个窗口的相对改善不足时启动评估。默认启用 `growth.proposal_screening`，按样本量、时间段、环境上下文、残差同号率和环境离散度筛选候选。最近的输入 Signature 确定 Parent。
+
+设置 `training.finetune.growth.proposal_screening: false` 时，每个有有效标签的任务取平方残差最大的 `ceil(n × candidate_fraction)` 条难例，保留全部诊断。只要求有可用的父专家、有限的距离和误差统计、可用的专家容量与评估预算。按难例平均平方残差选出一个任务，候选默认使用完整 Training Probe。监测的 `min_samples`、验证和历史样本下限及所有接纳条件继续生效。缺少该字段的旧配置和 checkpoint 沿用原筛选逻辑。
+
+`training.finetune.growth.parent_selection` 默认是 `nearest`，沿用最近 Signature。设为 `all` 时，最近匹配只用于诊断。每轮从同一 Live 模型独立分裂全部 K 个父专家，三个 Fixed-K 对照各训练一次。每个分裂单独执行原接纳检查，通过者中联合验证探针 MSE 最低的一个获得该轮预留的新专家 ID。全部失败时保留 Live。每轮只消耗一次 Growth 评估预算，实际候选更新步数为 `(3 + K) × candidate_steps`。
+
+全父专家模式下，`metrics.jsonl` 的 `growth` 事件按父专家顺序保存 `parent_candidates`。其中 `passed` 表示符合接纳条件，`selected` 表示实际接纳。`gain_vs_live` 和 `gain_vs_best_fixed` 均为对照 MSE 减候选 MSE。接纳的收益基准保持为最佳 Fixed-K。全部失败时，单轮摘要展示损失最低的失败候选，`decision.selected_parent_expert_id` 为空。
+
+在 `training.finetune.growth` 下可分别开启以下三个选项，旧配置和 checkpoint 默认均关闭。
+
+- `hard_sample_training` 复用 Live 监测时选出的目标任务难例。按平方归一化残差降序固定探针位置，记录在 `proposal.hard_indices`，恢复待评估的提议时沿用这些位置。三个固定对照和每个分裂候选按相同顺序循环训练，步数由 `training.finetune.candidate_steps` 指定。优化完整 MoE 损失，`hard_training` 记录训练后联合预测与单个专家的误差。候选验证仍使用完整 Validation Probe。
+- `independent_child_signature` 先在训练探针上检查两任务的预测和父子路由均分，再还原父专家的统计历史并清空子专家的权重、均值和 M2。按任务掩码和软路由权重更新子专家。未见任务的 Signature 保持未初始化，距离惩罚为零。接纳后恢复所有专家的联合更新。
+- `require_live_improvement` 额外要求 Growing-K 的联合验证探针 MSE 严格低于 Live。未满足时记录 `no_live_improvement`。
 
 `growth.mode: fixed` 保持固定 K；`monitor` 正常训练并记录探针，默认不提出候选；`evaluate` 在明确配置 plateau 和接纳阈值后比较 Router-only、Fixed-K Expert+Router、普通 Fixed-K Continued Training、Growing-K 四个独立候选。四者从同一个 Live checkpoint 出发，用同一固定 Training Probe、optimizer steps、样本预算、Validation 成员、Replay/蒸馏配置，并分别记录参数数、耗时和样本哈希。Fixed-K Continued 复制 Live optimizer 动量到独立 optimizer，其他候选用新 optimizer；四者互不修改 Live 状态。Growing-K 仅更新新增专家及其 Router 分支；已有专家和启用的 Shared Predictor 冻结。拆分时 Parent 与 Child Router mass 各减去 `log(2)`，Signature weight 与 M2 各平分，瞬时预测保持一致。
 

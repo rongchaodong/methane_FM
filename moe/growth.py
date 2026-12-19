@@ -77,6 +77,26 @@ class CandidateTrainer:
     def trainable_parameters(self):
         return (parameter for parameter in self.model.parameters() if parameter.requires_grad)
 
+    @torch.no_grad()
+    def start_independent_signature(self, latent, parent):
+        """Check the copied split before discarding the child's inherited moments."""
+        self.model.eval()
+        live = self.original(latent)
+        split = self.model(latent)
+        for task in TARGET_TYPES:
+            torch.testing.assert_close(split[task], live[task], atol=1e-6, rtol=1e-5)
+        for index in (parent, self.index):
+            torch.testing.assert_close(split["routing"][..., index], live["routing"][..., parent] / 2,
+                                       atol=1e-6, rtol=1e-5)
+        signatures = self.model.signatures
+        for name in signatures.statistics:
+            values = getattr(signatures, name)
+            # split() halved the parent mass and M2. Keep its entire original history.
+            values[:, parent].copy_(getattr(self.original.signatures, name)[:, parent])
+            values[:, self.index].zero_()
+        self.enable_training_mode()
+        return max(float((split[task] - live[task]).abs().max()) for task in TARGET_TYPES)
+
     @property
     def trainable_parameter_count(self):
         return sum(parameter.numel() for parameter in self.trainable_parameters())
@@ -110,7 +130,8 @@ class GrowthManager:
         # Read old checkpoint configurations without using their matching rule.
         persistence=2, latent_weight=1.0, response_weight=1.0, distance_threshold=None,
         loss_threshold=None, gain_threshold=0.0, forgetting_weight=1.0, parameter_weight=0.0,
-        max_forgetting=0.0,
+        max_forgetting=0.0, *, proposal_screening=True, parent_selection="nearest",
+        hard_sample_training=False, independent_child_signature=False, require_live_improvement=False,
     ):
         integers = (max_experts, min_samples, min_validation_samples, min_replay_samples,
                     monitoring_interval_steps, plateau_window, min_time_periods, min_contexts)
@@ -120,6 +141,13 @@ class GrowthManager:
             raise ValueError("Warm-up and cooldown steps must be nonnegative integers")
         if not 0 < candidate_fraction <= 1:
             raise ValueError("Candidate fraction must be in (0, 1]")
+        if not isinstance(proposal_screening, bool):
+            raise ValueError("proposal_screening must be a boolean")
+        if parent_selection not in ("nearest", "all"):
+            raise ValueError("parent_selection must be nearest or all")
+        if not all(isinstance(v, bool) for v in (hard_sample_training, independent_child_signature,
+                                                require_live_improvement)):
+            raise ValueError("Growth training, signature and live improvement switches must be boolean")
         for name, value in (
             ("min_relative_improvement", min_relative_improvement),
             ("min_effect_size", min_effect_size),
@@ -145,6 +173,11 @@ class GrowthManager:
         self.min_relative_improvement = min_relative_improvement
         self.monitor_only = monitor_only
         self.candidate_fraction = candidate_fraction
+        self.proposal_screening = proposal_screening
+        self.parent_selection = parent_selection
+        self.hard_sample_training = hard_sample_training
+        self.independent_child_signature = independent_child_signature
+        self.require_live_improvement = require_live_improvement
         self.min_time_periods = min_time_periods
         self.min_contexts = min_contexts
         self.min_effect_size = min_effect_size
@@ -231,21 +264,26 @@ class GrowthManager:
         queries = batch.get("query", [None] * len(latent))
         contexts = batch.get("site_id", [None] * len(latent))
         choices = []
+        hard_indices = {}
+        minimum = self.min_samples if self.proposal_screening else 1
         for task_index, task in enumerate(TARGET_TYPES):
             indices = torch.where(valid & types.eq(task_index))[0]
-            if len(indices) < self.min_samples:
+            if len(indices) < minimum:
                 continue
-            count = min(len(indices), max(self.min_samples, math.ceil(len(indices) * self.candidate_fraction)))
+            count = max(minimum, math.ceil(len(indices) * self.candidate_fraction))
             hard = indices[errors[indices].square().topk(count).indices]
+            if self.hard_sample_training:
+                hard_indices[task] = hard
             periods = {self._period(queries[int(index)]) for index in hard.tolist()}
             periods.discard(None)
             sites = {str(contexts[int(index)]) for index in hard.tolist() if contexts[int(index)] is not None}
             centroid = latent[hard].double().mean(dim=0).to(latent.dtype)
             known = model.signatures.initialized[task_index]
-            if not bool(known.any()):
-                continue
             distances = model.signatures.distances(centroid[None])[0, task_index]
-            parent = int(distances.masked_fill(~known, torch.inf).argmin())
+            available = known & torch.isfinite(distances)
+            if not bool(available.any()):
+                continue
+            parent = int(distances.masked_fill(~available, torch.inf).argmin())
             variance = model.signatures.variance[task_index, parent].to(latent.dtype)
             scale = variance + model.signatures.epsilon
             within = ((latent[hard] - centroid).square() / scale).mean(dim=-1).mean()
@@ -266,18 +304,20 @@ class GrowthManager:
                 "residual_sign_consistency": max(positive, negative) / count,
             })
         event["task_evidence"] = choices
-        supported = [row for row in choices if row["time_periods"] >= self.min_time_periods
-                     and row["contexts"] >= self.min_contexts
-                     and math.isfinite(row["environment_dispersion_ratio"])
-                     and math.isfinite(row["mean_squared_residual"])
-                     and (self.max_environment_dispersion_ratio is None or
-                          row["environment_dispersion_ratio"] <= self.max_environment_dispersion_ratio)
-                     and (self.min_signed_residual_consistency is None or
-                          row["residual_sign_consistency"] >= self.min_signed_residual_consistency)]
+        supported = [row for row in choices if math.isfinite(row["environment_dispersion_ratio"])
+                     and math.isfinite(row["mean_squared_residual"])]
+        if self.proposal_screening:
+            supported = [row for row in supported if row["time_periods"] >= self.min_time_periods
+                         and row["contexts"] >= self.min_contexts
+                         and (self.max_environment_dispersion_ratio is None or
+                              row["environment_dispersion_ratio"] <= self.max_environment_dispersion_ratio)
+                         and (self.min_signed_residual_consistency is None or
+                              row["residual_sign_consistency"] >= self.min_signed_residual_consistency)]
         if model.num_experts >= self.max_experts:
             event.update(status="skipped", reason="max_experts")
         elif not supported:
-            event.update(status="skipped", reason="candidate_structure_or_support")
+            event.update(status="skipped", reason="candidate_structure_or_support" if self.proposal_screening
+                         else "no_valid_candidate")
         else:
             selected = max(supported, key=lambda row: row["mean_squared_residual"])
             proposal_id = self.next_proposal
@@ -287,6 +327,13 @@ class GrowthManager:
             self.next_proposal = proposal_id + 1
             event.update(selected, ready=True, triggered=True, status="proposed",
                          proposal_id=proposal_id, candidate_id=f"expert_g{proposal_id:06d}")
+            if self.hard_sample_training:
+                event["hard_indices"] = hard_indices[selected["task"]].tolist()
+            if self.parent_selection == "all":
+                # The centroid match is diagnostic only. Reserve one child ID for the whole round.
+                event["nearest_parent"] = event.pop("parent")
+                event["nearest_parent_expert_id"] = event.pop("parent_expert_id")
+                event["parent_expert_ids"] = [record["expert_id"] for record in model.expert_records]
         if not event["ready"]:
             self.plateau_streak = 0
             self.cooldown_until = step + self.cooldown_steps
@@ -309,6 +356,18 @@ class GrowthManager:
         training_reports=None, paired_improvement=None, step, birth_checkpoint=None,
         historical_stage_validation=None,
     ):
+        evidence, reasons = self.assess_comparison(
+            model, candidates, target_validation, historical_validation, proposal=proposal,
+            training_reports=training_reports, paired_improvement=paired_improvement, step=step,
+            historical_stage_validation=historical_stage_validation,
+        )
+        return self.commit_comparison(model, candidates["growing_k"], evidence, reasons, birth_checkpoint)
+
+    def assess_comparison(
+        self, model, candidates, target_validation, historical_validation, *, proposal,
+        training_reports, paired_improvement, step, historical_stage_validation,
+    ):
+        """Evaluate the existing acceptance rules without changing candidates or growth state."""
         reasons = []
         required = (*FIXED_MODES, "growing_k")
         if (any(mode not in candidates for mode in required) or
@@ -366,6 +425,8 @@ class GrowthManager:
         if any(value is None or not math.isfinite(value) for value in scores.values()):
             reasons.append("nonfinite_validation")
         else:
+            if self.require_live_improvement and scores["growing_k"] >= scores["live"]:
+                reasons.append("no_live_improvement")
             raw_gain = scores[best_fixed] - scores["growing_k"]
             penalty = (self.complexity_penalty or 0) * candidates["growing_k"].parameter_delta
             evidence.update(best_fixed=best_fixed, raw_gain=raw_gain,
@@ -479,18 +540,21 @@ class GrowthManager:
             reasons.append("new_expert_inactive")
         elif self.min_new_expert_weight is not None and expert_weight[-1] < self.min_new_expert_weight:
             reasons.append("new_expert_inactive")
+        return evidence, sorted(set(reasons))
+
+    def commit_comparison(self, model, growing, evidence, reasons, birth_checkpoint):
         accepted = not reasons
         selected = model
         if accepted:
-            selected = candidates["growing_k"].promote()
+            selected = growing.promote()
             selected.refresh_fingerprints()
             record = selected.expert_records[-1]
             record.update(status="active", validation=deepcopy(evidence),
                           birth_checkpoint=str(birth_checkpoint) if birth_checkpoint is not None else None)
         self.plateau_streak = 0
-        self.cooldown_until = step + self.cooldown_steps
+        self.cooldown_until = evidence["step"] + self.cooldown_steps
         event = {**evidence, "status": "accepted" if accepted else "rejected",
-                 "reasons": sorted(set(reasons)), "expert_count": selected.num_experts,
+                 "reasons": reasons, "expert_count": selected.num_experts,
                  "cooldown_until": self.cooldown_until}
         self.history.append(deepcopy(event))
         return selected, event

@@ -283,6 +283,12 @@ Without Simulation Pretraining 对照使用随机初始化的 K=4 MoE。推荐�
 
 [仅专家的观测 MoE](moe/README.md#仅专家的观测-moe) 关闭共享预测器，四个初始专家各用 `135 → 32 → GELU → 2` 直接预测归一化通量。它沿用无预训练对照的标签尺度、冻结 Encoder、观测划分与四候选 Growth。旧配置和 checkpoint 默认启用共享预测器。
 
+观测 MoE 可用 `training.finetune.growth.proposal_screening: false` 关闭候选结构初筛。仅关闭初筛时，平台期触发后仍按难例选择任务和父专家，四个候选用完整 Training Probe 训练，沿用原验证接纳条件。默认继续筛选，详见 [Expert Growth](moe/README.md)。
+
+将 `training.finetune.growth.parent_selection` 设为 `all` 可在同一轮逐一尝试分裂所有父专家，共用三个固定专家数对照。只接纳符合原条件且联合验证探针 MSE 最低的一个候选。默认 `nearest` 保留原选择方式。
+
+候选训练还支持在目标任务的固定难例上优化完整 MoE 的预测误差、独立积累子专家 Signature，以及要求联合验证探针 MSE 严格优于 Live。分裂候选只更新新专家及其 Router 分支。三个选项默认关闭，见 [MoE 配置](moe/README.md)。
+
 ## Task 6B 时序基线
 
 历史 Task 6B 实验曾按五个产品分别训练。四个固定特征实验只更新 `Input → Linear(32) → GELU → Linear(1)` 的回归头。端到端实验同一步更新空间 Cross Attention、GRU、时间读出和回归头。Encoder 沿用 Task 6A 的逐日原生空间读入、4 个注意力头、单层单向 GRU、独立初始状态和 90 天历史。当前 Query 内的状态读出 64 维向量。1979 年开头沿用已有 ERA5 可见范围。
